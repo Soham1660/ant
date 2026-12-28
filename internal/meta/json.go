@@ -2,6 +2,7 @@ package meta
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"encoding"
 	"encoding/json"
 	"fmt"
@@ -195,8 +196,16 @@ func jsonColumn(t reflect.Type) bool {
 // column types into binding (see containerParam). A json.RawMessage in a
 // column whose type f names as binary is plain bytes there. SQL Server keeps one
 // in text otherwise, as migrations declare it, and takes no text in a binary
-// column.
+// column. A nil slice is NULL, also one of a named type, which binding makes a
+// slice of the basic type, and so an empty array.
 func (f *Field) Bound(v any) any {
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice && rv.IsNil() &&
+		rv.Type().Elem().Kind() != reflect.Uint8 {
+		if _, stores := v.(driver.Valuer); !stores {
+			return nil
+		}
+	}
+
 	if f.Type != nil {
 		switch f.Type.Kind() {
 		case reflect.Map, reflect.Slice, reflect.Pointer:
