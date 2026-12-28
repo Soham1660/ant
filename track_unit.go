@@ -2461,6 +2461,11 @@ func (u *unit) insertBatch(
 
 	generated := key != nil && key.Generated && key.Value(first.entity).IsZero()
 
+	// DEFAULT VALUES is one row.
+	if len(insertColumns(first.model, generated)) == 0 {
+		return nil, nil
+	}
+
 	if slices.ContainsFunc(first.model.Relations, func(r *meta.Relation) bool { return r.Touch }) {
 		return nil, nil
 	}
