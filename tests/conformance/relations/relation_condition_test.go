@@ -2,10 +2,12 @@ package relations
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/skudra-go/ant"
+	"github.com/skudra-go/ant/internal/meta"
 	"github.com/skudra-go/ant/internal/testdb"
 )
 
@@ -732,5 +734,199 @@ func TestMistakeInARelationConditionShowsAtOpen(t *testing.T) {
 		_, err := ant.Wrap[LedgerDB](target.Dialect, target.DB)
 		require.ErrorIs(t, err, ant.ErrNotImplemented)
 		require.ErrorContains(t, err, "Ledger.Settled")
+	})
+}
+
+// Drawer has a relation whose condition is a subquery over its own model. No other
+// test may use Drawer, Spool and Thread, which a context would then have configured.
+type Drawer struct {
+	ID        int64
+	ParentID  *int64
+	Locked    bool
+	DeletedAt ant.DeletedAt
+	Children  []Drawer
+	Open      []Drawer
+}
+
+var (
+	Drawers = ant.Fields[Drawer]()
+	drawers ant.Table[Drawer]
+)
+
+func (Drawer) Configure(b *ant.ModelBuilder[Drawer]) {
+	b.HasMany(&Drawers.Children).ForeignKey(&Drawers.ParentID)
+
+	b.HasMany(&Drawers.Open).
+		ForeignKey(&Drawers.ParentID).
+		Where(ant.InSub(
+			&Drawers.ID,
+			ant.SubOf(drawers.Where(ant.Eq(&Drawers.Locked, false)), &Drawers.ID),
+		))
+
+	// The subquery above was made before this is known.
+	b.Table("cabinet_drawers")
+}
+
+type DrawerDB struct {
+	ant.Context
+	Drawers ant.Table[Drawer]
+}
+
+// Spool and Thread have a relation each whose condition is a subquery over the
+// other.
+type Spool struct {
+	ID       int64
+	ThreadID *int64
+	Threads  []Thread
+}
+
+type Thread struct {
+	ID      int64
+	SpoolID *int64
+	Spools  []Spool
+}
+
+var (
+	Spools  = ant.Fields[Spool]()
+	Threads = ant.Fields[Thread]()
+	spools  ant.Table[Spool]
+	threads ant.Table[Thread]
+)
+
+func (Spool) Configure(b *ant.ModelBuilder[Spool]) {
+	b.HasMany(&Spools.Threads).
+		ForeignKey(&Threads.SpoolID).
+		Where(ant.Exists(threads.Where(ant.IsNull(&Threads.SpoolID))))
+}
+
+func (Thread) Configure(b *ant.ModelBuilder[Thread]) {
+	b.HasMany(&Threads.Spools).
+		ForeignKey(&Spools.ThreadID).
+		Where(ant.Exists(spools.Where(ant.IsNull(&Spools.ThreadID))))
+}
+
+type SpoolDB struct {
+	ant.Context
+	Spools ant.Table[Spool]
+}
+
+// opens fails the test if open does not return: a model that waits for its own
+// Configure waits without end.
+func opens(t *testing.T, open func() error) {
+	t.Helper()
+
+	done := make(chan error, 1)
+
+	go func() { done <- open() }()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the context does not open: a model waits for its own Configure")
+	}
+}
+
+// A relation's condition may be a subquery over the same model, whose Configure
+// is still running then (#812).
+func TestRelationConditionIsASubqueryOverItsOwnModel(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, target testdb.Target) {
+		target.Connect(t)
+
+		var db *DrawerDB
+
+		opens(t, func() (err error) {
+			db, err = ant.Wrap[DrawerDB](target.Dialect, target.DB)
+
+			return err
+		})
+
+		ctx := t.Context()
+		require.NoError(t, db.EnsureCreated(ctx))
+
+		root := &Drawer{}
+		require.NoError(t, db.Drawers.Insert(ctx, root))
+
+		open := &Drawer{ParentID: &root.ID}
+		require.NoError(t, db.Drawers.Insert(ctx, open))
+		require.NoError(t, db.Drawers.Insert(ctx, &Drawer{ParentID: &root.ID, Locked: true}))
+
+		gone := &Drawer{ParentID: &root.ID}
+		require.NoError(t, db.Drawers.Insert(ctx, gone))
+		require.NoError(t, db.Drawers.DeleteByID(ctx, gone.ID))
+
+		read, err := db.Drawers.Include(&Drawers.Open).Find(ctx, root.ID)
+		require.NoError(t, err)
+		require.Len(t, read.Open, 1)
+		require.Equal(t, open.ID, read.Open[0].ID)
+
+		n, err := db.Drawers.Where(ant.Has(&Drawers.Open)).Count(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+
+		n, err = db.Drawers.LeftJoinMany(&Drawers.Open).
+			Where(ant.Eq(&Drawers.ID, root.ID)).
+			Count(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+
+		n, err = db.Drawers.Where(ant.Has(&Drawers.Open)).
+			Update(ctx, ant.Set(&Drawers.Locked, true))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+	})
+}
+
+func TestRelationConditionsAreSubqueriesOverEachOthersModels(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, target testdb.Target) {
+		target.Connect(t)
+
+		opens(t, func() error {
+			_, err := ant.Wrap[SpoolDB](target.Dialect, target.DB)
+
+			return err
+		})
+	})
+}
+
+// Coil asks, while it is being configured, for a join that needs it configured.
+type Coil struct {
+	ID       int64
+	ParentID *int64
+	Parent   *Coil
+	Children []Coil
+}
+
+var (
+	Coils = ant.Fields[Coil]()
+	coils ant.Table[Coil]
+)
+
+func (Coil) Configure(b *ant.ModelBuilder[Coil]) {
+	b.HasMany(&Coils.Children).
+		ForeignKey(&Coils.ParentID).
+		Where(ant.Exists(coils.Join(&Coils.Parent)))
+}
+
+type CoilDB struct {
+	ant.Context
+	Coils ant.Table[Coil]
+}
+
+// What cannot be left for later says so, and does not hang (#812).
+func TestModelThatWaitsForItselfIsRefused(t *testing.T) {
+	testdb.Serial(t)
+
+	limit := meta.ConfigureLimit
+	meta.ConfigureLimit = 20 * time.Millisecond
+
+	defer func() { meta.ConfigureLimit = limit }()
+
+	testdb.ForEach(t, func(t *testing.T, target testdb.Target) {
+		target.Connect(t)
+
+		_, err := ant.Wrap[CoilDB](target.Dialect, target.DB)
+		require.ErrorIs(t, err, ant.ErrBadSchema)
+		require.ErrorContains(t, err, "Coil.Configure waits for itself")
 	})
 }

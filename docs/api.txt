@@ -695,6 +695,7 @@ ant: type UnixTime
 ant: type ValidationError
 ant: type Validator
 ant: type Window
+ant: var ErrAddedTwice
 ant: var ErrBadSchema
 ant: var ErrConcurrency
 ant: var ErrConcurrentUse
@@ -946,6 +947,7 @@ qb: const OpNe
 qb: const RightJoin
 qb: func (Secret) LogValue() slog.Value
 qb: func (Secret) String() string
+qb: func (c In) List() bool
 qb: func (d *Deferred) Origin() *Deferred
 qb: func (s Secret) Value() (driver.Value, error)
 qb: func Aliased(c Cond, table *TableRef, alias string) Cond

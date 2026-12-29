@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/big"
 	"reflect"
 	"runtime"
 	"slices"
@@ -261,8 +262,70 @@ func keyReader(t reflect.Type) func(unsafe.Pointer) (any, bool) {
 	return nil
 }
 
-// Indirect reports whether a value of t can share memory with its copy.
-func Indirect(t reflect.Type) bool {
+// sharing says what a copy of a value of a type shares with it.
+type sharing struct {
+	// indirect is whether it shares any memory.
+	indirect bool
+	// opaque is whether some of that is behind unexported fields, of a type that
+	// can be read and written through driver.Valuer and sql.Scanner.
+	opaque bool
+	// ints are the offsets of the *big.Int fields of such a type, if they are all
+	// that it hides, as in a decimal.
+	ints []uintptr
+}
+
+var sharings sync.Map // reflect.Type to sharing
+
+// sharingOf returns the sharing of t, which is worked out once for each type.
+func sharingOf(t reflect.Type) sharing {
+	if s, ok := sharings.Load(t); ok {
+		return s.(sharing)
+	}
+
+	s := sharing{opaque: scansWhatItStores(t) && hidesState(t, nil)}
+	s.indirect = s.opaque || indirect(t)
+
+	if s.opaque {
+		s.ints = bigInts(t)
+	}
+
+	sharings.Store(t, s)
+
+	return s
+}
+
+// bigInts returns the offsets of the *big.Int fields of the struct t, or nil if
+// another of its fields refers to memory as well.
+func bigInts(t reflect.Type) []uintptr {
+	var out []uintptr
+
+	for sf := range t.Fields() {
+		switch {
+		case sf.Type == bigIntType:
+			out = append(out, sf.Offset)
+		case refers(sf.Type):
+			return nil
+		}
+	}
+
+	return out
+}
+
+// Indirect reports whether a value of t can share memory with its copy, as far
+// as a snapshot can do something about it.
+func Indirect(t reflect.Type) bool { return sharingOf(t).indirect }
+
+// Opaque reports whether t is a struct that keeps maps, slices or pointers in
+// unexported fields, which reflect cannot copy, and gives its whole value through
+// driver.Valuer and sql.Scanner, which can (#730).
+func Opaque(t reflect.Type) bool { return t.Kind() == reflect.Struct && sharingOf(t).opaque }
+
+// BigInts returns the offsets of the *big.Int fields of a type that Opaque
+// reports, if those are all that it refers to, so that copying them copies it. It
+// spares a decimal, of which a row can have many, from being written and parsed.
+func BigInts(t reflect.Type) []uintptr { return sharingOf(t).ints }
+
+func indirect(t reflect.Type) bool {
 	if t == timeType {
 		return false
 	}
@@ -278,6 +341,70 @@ func Indirect(t reflect.Type) bool {
 		}
 	case reflect.Array:
 		return Indirect(t.Elem())
+	}
+
+	return false
+}
+
+// scansWhatItStores reports whether t is a struct that is both a driver.Valuer
+// and an sql.Scanner.
+func scansWhatItStores(t reflect.Type) bool {
+	if t == timeType || t.Kind() != reflect.Struct {
+		return false
+	}
+
+	// The methods of a type are those of its pointer too.
+	p := reflect.PointerTo(t)
+
+	return p.Implements(scannerType) && p.Implements(valuerType)
+}
+
+// hidesState reports whether a value of t refers to memory through an unexported
+// field of its own, or of what it holds. A type inside it that scans what it
+// stores is left out, since it is copied that way by itself. seen are the types
+// being looked into, as a type can hold itself through a pointer.
+func hidesState(t reflect.Type, seen []reflect.Type) bool {
+	if t == timeType || slices.Contains(seen, t) {
+		return false
+	}
+
+	if len(seen) > 0 && scansWhatItStores(t) {
+		return false
+	}
+
+	seen = append(slices.Clip(seen), t)
+
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		return hidesState(t.Elem(), seen)
+	case reflect.Struct:
+		for sf := range t.Fields() {
+			if sf.IsExported() && hidesState(sf.Type, seen) || !sf.IsExported() && refers(sf.Type) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// refers reports whether a value of t refers to memory, in any field.
+func refers(t reflect.Type) bool {
+	if t == timeType {
+		return false
+	}
+
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface:
+		return true
+	case reflect.Struct:
+		for sf := range t.Fields() {
+			if refers(sf.Type) {
+				return true
+			}
+		}
+	case reflect.Array:
+		return refers(t.Elem())
 	}
 
 	return false
@@ -470,6 +597,15 @@ func (r *Relation) Related(entity unsafe.Pointer) []unsafe.Pointer {
 	}
 
 	return out
+}
+
+// Spare reports whether p lies in the memory of the slice that entity's relation
+// r holds, past the slice's end.
+func (r *Relation) Spare(entity, p unsafe.Pointer) bool {
+	v := reflect.NewAt(r.Type, r.Slot(entity)).Elem()
+	size, at, start := r.Target.Size(), uintptr(p), v.Pointer()
+
+	return at >= start+uintptr(v.Len())*size && at < start+uintptr(v.Cap())*size
 }
 
 // Relation is a field that refers to another model and is not a column.
@@ -995,9 +1131,14 @@ type Model struct {
 	// can express, such as a key of several columns.
 	Constraints []*ForeignKey
 
-	columns   map[string]*Field
-	configure sync.Once
-	err       error
+	columns map[string]*Field
+	// configuring is set once Configure started, and configured is closed when it
+	// is over.
+	configuring atomic.Bool
+	configured  chan struct{}
+	// awaited is set when something gave up waiting for Configure.
+	awaited atomic.Bool
+	err     error
 	// frozen is set once configuration is over and the fields no longer change,
 	// and lists holds what is derived from them from then on.
 	frozen   atomic.Bool
@@ -1331,23 +1472,65 @@ func (m *Model) field(short string) *Field {
 // Has reports whether f is a field of m.
 func (m *Model) Has(f *Field) bool { return slices.Contains(m.Fields, f) }
 
-// Configure runs f once, recording the error it returns.
+// ConfigureLimit is how long a Configure that is running is waited for. It only
+// declares things, so one that takes longer waits for itself. Only tests change
+// it.
+var ConfigureLimit = 5 * time.Second
+
+// Configure runs f once, recording the error it returns, and waits for another
+// call that runs it. A Configure can lead back to itself, as one that joins its
+// own model does, and would then wait without end and say nothing. So the wait
+// has a limit, past which the model gets an error and the caller goes on.
 func (m *Model) Configure(f func() error) {
-	m.configure.Do(func() {
-		if m.err == nil {
-			m.err = f()
-		}
+	if m.frozen.Load() {
+		return
+	}
 
-		if m.err == nil {
-			m.err = m.distinctColumns()
-		}
+	if m.configuring.CompareAndSwap(false, true) {
+		// Also after a panic, as what waits would wait on.
+		defer close(m.configured)
 
-		if m.err == nil {
-			m.err = m.roles()
-		}
+		m.configureWith(f)
 
-		m.frozen.Store(true)
-	})
+		return
+	}
+
+	if m.awaited.Load() {
+		return
+	}
+
+	limit := time.NewTimer(ConfigureLimit)
+	defer limit.Stop()
+
+	select {
+	case <-m.configured:
+	case <-limit.C:
+		m.awaited.Store(true)
+	}
+}
+
+func (m *Model) configureWith(f func() error) {
+	if m.err == nil {
+		m.err = f()
+	}
+
+	if m.awaited.Load() {
+		m.err = fmt.Errorf(
+			"%w: %s.Configure waits for itself: something in it needs %[2]s configured first, such as a relation's Where with a subquery that joins or includes. Use ant.Has or a subquery without them there, or put the condition in the query",
+			errs.ErrBadSchema,
+			m.Type.Name(),
+		)
+	}
+
+	if m.err == nil {
+		m.err = m.distinctColumns()
+	}
+
+	if m.err == nil {
+		m.err = m.roles()
+	}
+
+	m.frozen.Store(true)
 }
 
 // Configured reports whether Configure is over, with or without an error.
@@ -1995,9 +2178,10 @@ func notStruct(t reflect.Type) error {
 
 func build(t reflect.Type) *Model {
 	m := &Model{
-		Type:    t,
-		Table:   &qb.TableRef{Name: TableName(ModelName(t))},
-		columns: map[string]*Field{},
+		configured: make(chan struct{}),
+		Type:       t,
+		Table:      &qb.TableRef{Name: TableName(ModelName(t))},
+		columns:    map[string]*Field{},
 	}
 
 	if t.Kind() != reflect.Struct {
@@ -2281,6 +2465,7 @@ var (
 	unixMilliType = reflect.TypeFor[UnixMilli]()
 	scannerType   = reflect.TypeFor[sql.Scanner]()
 	valuerType    = reflect.TypeFor[driver.Valuer]()
+	bigIntType    = reflect.TypeFor[*big.Int]()
 	jsonReader    = reflect.TypeFor[json.Unmarshaler]()
 )
 

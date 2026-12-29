@@ -93,6 +93,7 @@ type renderer struct {
 	top          *qb.Select // the statement itself, when it is a SELECT
 	rows         *qb.Select // the SELECT of an INSERT, whose order is the statement's
 	duplicateKey bool       // inside ON DUPLICATE KEY UPDATE
+	returned     bool       // the CASE about to be written is a column of top
 
 	// keyed holds, with RecursiveUnionAll, the key of each recursive CTE in
 	// scope that is read once per key, by its lowered name, and unbounded that
@@ -621,18 +622,32 @@ func (r *renderer) node(e qb.Expr) {
 		r.related(e.Select, e.Deferred, false)
 		r.write(")")
 	case qb.Case:
+		returned, typed := r.returned, r.s.ValueType != nil && valuer.OnlyParams(e)
+		r.returned = false
+
+		result := func(e qb.Expr) {
+			if typed {
+				e = r.typedValue(e, returned)
+			}
+
+			_, isCase := e.(qb.Case)
+			r.returned = returned && isCase
+
+			r.expr(e)
+		}
+
 		r.write("CASE")
 
 		for _, w := range e.Whens {
 			r.write(" WHEN ")
 			r.cond(w.If)
 			r.write(" THEN ")
-			r.expr(w.Then)
+			result(w.Then)
 		}
 
 		if e.Else != nil {
 			r.write(" ELSE ")
-			r.expr(e.Else)
+			result(e.Else)
 		}
 
 		r.write(" END")
@@ -660,7 +675,7 @@ func (r *renderer) node(e qb.Expr) {
 
 		r.write(e.Collation)
 	case qb.Cast:
-		if e.Enum && r.s.NoEnumTypes {
+		if e.Enum && r.s.NoEnumTypes || e.Untyped && r.valueType(e.Value, true) == "" {
 			r.expr(e.Value)
 
 			return
@@ -698,6 +713,26 @@ func (r *renderer) node(e qb.Expr) {
 	default:
 		r.fail("expression", e)
 	}
+}
+
+// typedValue returns a bound value with a cast to its type, if it needs one.
+func (r *renderer) typedValue(e qb.Expr, returned bool) qb.Expr {
+	if name := r.valueType(e, returned); name != "" {
+		return qb.Cast{Value: e, Type: name}
+	}
+
+	return e
+}
+
+// valueType returns the type that Syntax.ValueType gives a bound value, or "" if
+// it needs none or e is not one.
+func (r *renderer) valueType(e qb.Expr, returned bool) string {
+	p, ok := qb.ParamOf(e)
+	if !ok || r.s.ValueType == nil {
+		return ""
+	}
+
+	return r.s.ValueType(p.Value, returned)
 }
 
 func (r *renderer) function(f qb.Func) {
@@ -1371,7 +1406,21 @@ func (r *renderer) selectStmt(s *qb.Select) {
 	}
 
 	r.grouped = grouped
-	list(r, s.Columns, r.selected)
+
+	// Not with list, as a function that holds s is one more allocation for each
+	// query.
+	for i, c := range s.Columns {
+		if i > 0 {
+			r.write(", ")
+		}
+
+		// A set operation may give the column the type of another SELECT's.
+		_, isCase := c.Value.(qb.Case)
+		r.returned = isCase && s == r.top && len(s.Sets) == 0
+
+		r.selected(c)
+	}
+
 	r.grouped = nil
 
 	if s.From.Table != nil || s.From.Sub != nil || s.From.Name != "" || s.From.Raw != nil ||
@@ -2036,6 +2085,12 @@ func (r *renderer) related(s *qb.Select, d *qb.Deferred, exists bool) {
 		return
 	}
 
+	r.deferredSelect(d, func(built *qb.Select) { r.subquery(built, exists) })
+}
+
+// deferredSelect builds d and calls write with it, unless it is being written
+// already, which would never end.
+func (r *renderer) deferredSelect(d *qb.Deferred, write func(built *qb.Select)) {
 	if r.err != nil {
 		return
 	}
@@ -2058,7 +2113,7 @@ func (r *renderer) related(s *qb.Select, d *qb.Deferred, exists bool) {
 
 	defer func() { r.deferred = r.deferred[:len(r.deferred)-1] }()
 
-	r.subquery(built, exists)
+	write(built)
 }
 
 // subquery writes the SELECT of IN, EXISTS, or a scalar subquery. MySQL refuses
@@ -2339,7 +2394,7 @@ func (r *renderer) cond(c qb.Cond) {
 	case *qb.Compare:
 		r.compare(*c)
 	case qb.In:
-		if bind := r.jsonOperand(c.Left); bind != nil && c.Sub == nil {
+		if bind := r.jsonOperand(c.Left); bind != nil && c.List() {
 			values := make([]qb.Expr, len(c.Values))
 
 			for i, v := range c.Values {
@@ -2432,6 +2487,15 @@ func (r *renderer) group(conds []qb.Cond, sep, empty string) {
 // constant: nothing is a member of it. A paged subquery goes inside a derived
 // table where the database refuses LIMIT in IN, as MySQL and MariaDB do.
 func (r *renderer) in(c qb.In) {
+	if d := c.Deferred; d != nil {
+		r.deferredSelect(d, func(built *qb.Select) {
+			c.Sub, c.Deferred = built, nil
+			r.in(c)
+		})
+
+		return
+	}
+
 	if c.Sub == nil && len(c.Values) == 0 {
 		if c.Negate {
 			r.write("1 = 1")

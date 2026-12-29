@@ -742,7 +742,7 @@ func guardColumns(node any, read map[string]bool) bool {
 	case qb.Between:
 		return all(n.Left, n.Low, n.High)
 	case qb.In:
-		known := n.Sub == nil && guardColumns(n.Left, read)
+		known := n.List() && guardColumns(n.Left, read)
 
 		for _, v := range n.Values {
 			known = guardColumns(v, read) && known
@@ -1922,7 +1922,13 @@ func (t *Table[T]) InsertFrom(
 		stmt.Conflict = clause
 	}
 
-	columns := slices.Clip(rows.columns)
+	columns := slices.Clone(rows.columns)
+
+	for i, c := range columns {
+		if f := model.Column(c.Alias); f != nil {
+			columns[i].Value = caseInto(f, c.Value)
+		}
+	}
 
 	for _, field := range maintainedInsert(model, stmt.Columns, now) {
 		stmt.Columns = append(stmt.Columns, field.Column)
