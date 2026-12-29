@@ -227,6 +227,13 @@ func joinRelation(b *builder, kind qb.JoinKind, target source, r *meta.Relation,
 	}
 
 	if p := r.Pivot; p != nil {
+		filters := b.filters(s)
+		if kind != qb.InnerJoin && (len(filters) > 0 || len(r.Scope) > 0) {
+			joinOuterPivot(b, kind, owner, s, r, link, filters, picks)
+
+			return
+		}
+
 		alias := "ant_pivot" + strconv.Itoa(len(b.joins))
 		b.joined = append(b.joined, source{})
 
@@ -274,6 +281,72 @@ func joinRelation(b *builder, kind qb.JoinKind, target source, r *meta.Relation,
 				qb.Compare{Left: owner.col(link.Local), Op: qb.OpEq, Right: s.col(link.Foreign)},
 			},
 			scope...),
+	})
+}
+
+// joinOuterPivot outer-joins a many-to-many or through target via a
+// parenthesized pivot-and-target inner join so filtered-out targets do not leave
+// empty rows behind while keeping the real target table and primary key (#726).
+func joinOuterPivot(
+	b *builder,
+	kind qb.JoinKind,
+	owner, s source,
+	r *meta.Relation,
+	link meta.Link,
+	filters []qb.Cond,
+	picks func(qb.Expr, *meta.Field) []qb.Cond,
+) {
+	p := r.Pivot
+	pivotAlias := "ant_pivot" + strconv.Itoa(len(b.joins))
+	targetScope := joinedScope(r, s, false)
+
+	innerOn := make([]qb.Cond, 0, 1+len(targetScope)+len(filters))
+	innerOn = append(innerOn, qb.Compare{
+		Left:  qb.Column{Alias: pivotAlias, Name: p.Foreign},
+		Op:    qb.OpEq,
+		Right: s.col(link.Foreign),
+	})
+	innerOn = append(innerOn, targetScope...)
+	innerOn = append(innerOn, filters...)
+
+	// Filters were already placed inside the inner join, so statement() must not
+	// re-append them to the outer ON clause.
+	b.joined = append(b.joined, source{})
+
+	outerOn := []qb.Cond{
+		qb.Compare{
+			Left:  owner.col(link.Local),
+			Op:    qb.OpEq,
+			Right: qb.Column{Alias: pivotAlias, Name: p.Local},
+		},
+	}
+
+	for _, c := range r.Scope {
+		if ownerSide(r, c) {
+			outerOn = append(outerOn, c)
+		}
+	}
+
+	if r.Pick != nil {
+		key := link.Target.Key()
+		outerOn = append(outerOn, picks(s.col(key), key)...)
+	}
+
+	b.joins = append(b.joins, qb.Join{
+		Kind: kind,
+		Source: qb.Source{
+			Joined: &qb.Joined{
+				From: relatedPivotSource(p, pivotAlias),
+				Joins: []qb.Join{
+					{
+						Kind:   qb.InnerJoin,
+						Source: qb.Source{Table: s.model.Table, Alias: s.alias},
+						On:     innerOn,
+					},
+				},
+			},
+		},
+		On: outerOn,
 	})
 }
 

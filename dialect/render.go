@@ -1108,6 +1108,15 @@ func (r *renderer) source(s qb.Source) {
 	}
 
 	switch {
+	case s.Joined != nil:
+		r.write("(")
+		r.source(s.Joined.From)
+
+		for _, j := range s.Joined.Joins {
+			r.join(j)
+		}
+
+		r.write(")")
 	case s.Sub != nil:
 		read := r.read
 
@@ -1366,7 +1375,7 @@ func (r *renderer) selectStmt(s *qb.Select) {
 	r.grouped = nil
 
 	if s.From.Table != nil || s.From.Sub != nil || s.From.Name != "" || s.From.Raw != nil ||
-		s.From.Values != nil {
+		s.From.Values != nil || s.From.Joined != nil {
 		r.write(" FROM ")
 		r.source(s.From)
 	}
