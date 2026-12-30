@@ -16,7 +16,8 @@ import (
 
 // The models of a graph with every way to refer to another row: a tree in one table,
 // whose nodes are moved through a slice, a pointer or a key, a row referred to by a
-// pointer, a row of a parent's own, and rows whose key holds that of their parent.
+// pointer, a row of a parent's own, one whose key is its parent's, and rows whose key
+// holds that of their parent.
 type (
 	Folder struct {
 		ID       int64
@@ -28,6 +29,7 @@ type (
 		Children []Folder
 		Keeper   *Keeper
 		Cover    *Cover
+		Seal     *Seal
 		Pages    []Page
 	}
 
@@ -44,6 +46,12 @@ type (
 		Art      string
 	}
 
+	Seal struct {
+		FolderID int64
+		Text     string
+		Folder   *Folder
+	}
+
 	Page struct {
 		FolderID int64
 		Number   int
@@ -55,6 +63,7 @@ type (
 		Folders ant.Table[Folder]
 		Keepers ant.Table[Keeper]
 		Covers  ant.Table[Cover]
+		Seals   ant.Table[Seal]
 		Pages   ant.Table[Page]
 	}
 )
@@ -63,7 +72,12 @@ func (Folder) Configure(b *ant.ModelBuilder[Folder]) {
 	b.HasMany(&Folders.Children).ForeignKey(&Folders.ParentID)
 	b.BelongsTo(&Folders.Parent).ForeignKey(&Folders.ParentID)
 	b.HasOne(&Folders.Cover).ForeignKey(&Covers.FolderID).OnDelete(ant.Cascade)
+	b.HasOne(&Folders.Seal).ForeignKey(&Seals.FolderID).OnDelete(ant.Cascade)
 	b.HasMany(&Folders.Pages).ForeignKey(&Pages.FolderID).OnDelete(ant.Cascade)
+}
+
+func (Seal) Configure(b *ant.ModelBuilder[Seal]) {
+	b.Key(&Seals.FolderID)
 }
 
 func (Page) Configure(b *ant.ModelBuilder[Page]) {
@@ -74,6 +88,7 @@ var (
 	Folders = ant.Fields[Folder]()
 	Keepers = ant.Fields[Keeper]()
 	Covers  = ant.Fields[Cover]()
+	Seals   = ant.Fields[Seal]()
 	Pages   = ant.Fields[Page]()
 )
 
@@ -82,6 +97,7 @@ type graph struct {
 	folders map[string]folderRow
 	keepers map[string]string
 	covers  map[string]coverRow
+	seals   map[string]string // by their folder
 	pages   map[pageKey]string
 }
 
@@ -99,6 +115,7 @@ func emptyGraph() graph {
 		map[string]folderRow{},
 		map[string]string{},
 		map[string]coverRow{},
+		map[string]string{},
 		map[pageKey]string{},
 	}
 }
@@ -108,6 +125,7 @@ func (g graph) clone() graph {
 		maps.Clone(g.folders),
 		maps.Clone(g.keepers),
 		maps.Clone(g.covers),
+		maps.Clone(g.seals),
 		maps.Clone(g.pages),
 	}
 }
@@ -128,6 +146,10 @@ func (g graph) String() string {
 
 	for code, c := range g.covers {
 		out = append(out, fmt.Sprintf("%s of %s art=%s", code, c.folder, c.art))
+	}
+
+	for folder, text := range g.seals {
+		out = append(out, fmt.Sprintf("seal of %s text=%s", folder, text))
 	}
 
 	for key, body := range g.pages {
@@ -165,10 +187,11 @@ func (g graph) below(top string) []string {
 	return out
 }
 
-// drop takes folders out, with their covers and pages.
+// drop takes folders out, with their covers, seals and pages.
 func (g graph) drop(folders []string) {
 	for _, code := range folders {
 		delete(g.folders, code)
+		delete(g.seals, code)
 	}
 
 	maps.DeleteFunc(g.covers, func(_ string, c coverRow) bool {
@@ -193,6 +216,10 @@ func (g graph) same(other graph, folder string) bool {
 			if c.folder == folder {
 				pair.to.covers[code] = c
 			}
+		}
+
+		if text, ok := pair.from.seals[folder]; ok {
+			pair.to.seals[folder] = text
 		}
 
 		for key, body := range pair.from.pages {
@@ -230,6 +257,12 @@ const (
 	givenCover   move = "givenCover"   // of folder A, by a new struct with its key
 	moveCover    move = "moveCover"    // from folder A to folder B
 	noCover      move = "noCover"      // of folder A
+	newSeal      move = "newSeal"      // of folder A, in place of the one it has
+	sealByPtr    move = "sealByPtr"    // of folder A, by the seal's Folder
+	editSeal     move = "editSeal"     // of folder A
+	givenSeal    move = "givenSeal"    // of folder A, by a new struct with its key
+	moveSeal     move = "moveSeal"     // from folder A to folder B
+	noSeal       move = "noSeal"       // of folder A
 	addPage      move = "addPage"      // to folder A
 	editPage     move = "editPage"     // B of folder A
 	removePage   move = "removePage"   // B of folder A
@@ -281,6 +314,13 @@ var graphMoves = []move{
 	givenCover,
 	moveCover,
 	noCover,
+	newSeal,
+	newSeal,
+	sealByPtr,
+	editSeal,
+	givenSeal,
+	moveSeal,
+	noSeal,
 	addPage,
 	addPage,
 	editPage,
@@ -380,6 +420,13 @@ func (g *gardener) cover(folder string) *Cover {
 	return c
 }
 
+func (g *gardener) seal(folder string) *Seal {
+	s := &Seal{Text: g.code("text")}
+	g.wanted.seals[folder] = s.Text
+
+	return s
+}
+
 func (g *gardener) keeper() *Keeper {
 	k := &Keeper{Code: g.code("keeper"), Name: "new"}
 	g.wanted.keepers[k.Code] = k.Name
@@ -424,7 +471,8 @@ func (g *gardener) clean(folder string) bool {
 	return true
 }
 
-// tree makes a folder with folders, pages, a cover and a keeper in it, by the bits of n.
+// tree makes a folder with folders, pages, a cover, a seal and a keeper in it, by the
+// bits of n.
 func (g *gardener) tree(parent string, n, depth int) Folder {
 	f := g.folder(parent)
 
@@ -435,6 +483,10 @@ func (g *gardener) tree(parent string, n, depth int) Folder {
 	if n&2 != 0 {
 		g.page(&f)
 		g.page(&f)
+	}
+
+	if n&8 != 0 {
+		f.Seal = g.seal(f.Code)
 	}
 
 	if n&4 != 0 {
@@ -586,6 +638,8 @@ func (g *gardener) step(s graphStep) error {
 		g.forgetKeepers()
 	case newCover, editCover, givenCover, moveCover, noCover:
 		g.changeCover(s.Do, f.Folder, other.Folder)
+	case newSeal, givenSeal, sealByPtr, editSeal, moveSeal, noSeal:
+		return g.changeSeal(s.Do, f, other.Folder)
 	case addPage, editPage, removePage, replacePage, givenPages:
 		g.changePage(s, f.Folder)
 	}
@@ -695,7 +749,15 @@ func (g *gardener) remove(f held, n int) error {
 
 	for _, h := range g.held() {
 		if slices.Contains(below, h.Code) {
-			if !g.isStored(h.Code) {
+			// The session still has the struct a copy was made of, which outlives the row
+			// if the copy is removed, and is looked at by every later save.
+			if !g.isStored(h.Code) || g.copies[h.Code] {
+				return nil
+			}
+
+			// A seal added by its pointer waits to be saved with a folder that would go.
+			if h.Seal == nil && g.wanted.seals[h.Code] != g.stored.seals[h.Code] &&
+				g.wanted.seals[h.Code] != "" {
 				return nil
 			}
 
@@ -803,6 +865,51 @@ func (g *gardener) changeCover(do move, f, to *Folder) {
 	}
 }
 
+func (g *gardener) changeSeal(do move, f held, to *Folder) error {
+	if g.copies[f.Code] && do != editSeal || do == moveSeal && g.copies[to.Code] {
+		return nil
+	}
+
+	_, sealed := g.wanted.seals[f.Code]
+
+	switch {
+	case sealed && f.Seal == nil:
+		// It was added by its pointer, and the folder doesn't know of it.
+	case do == newSeal:
+		f.Seal = g.seal(f.Code)
+	case do == givenSeal:
+		f.Seal = g.seal(f.Code)
+		f.Seal.FolderID = f.ID
+	case do == sealByPtr:
+		if sealed || g.stored.seals[f.Code] != "" || f.in != nil && !g.isStored(f.Code) {
+			return nil
+		}
+
+		s := g.seal(f.Code)
+		s.Folder = pointer(f)
+
+		return ant.Add(g.ctx, g.db, s)
+	case f.Seal == nil:
+	case do == editSeal:
+		f.Seal.Text = g.code("edit")
+		g.wanted.seals[f.Code] = f.Seal.Text
+	case do == noSeal:
+		delete(g.wanted.seals, f.Code)
+		f.Seal = nil
+	case do == moveSeal && f.Folder != to:
+		if _, sealed := g.wanted.seals[to.Code]; sealed && to.Seal == nil {
+			return nil
+		}
+
+		// Its key is the folder's, and the key of a stored row can't change.
+		to.Seal, f.Seal = &Seal{Text: f.Seal.Text}, nil
+		delete(g.wanted.seals, f.Code)
+		g.wanted.seals[to.Code] = to.Seal.Text
+	}
+
+	return nil
+}
+
 func (g *gardener) changePage(s graphStep, f *Folder) {
 	if g.copies[f.Code] && s.Do != editPage {
 		return
@@ -903,6 +1010,8 @@ func (g *gardener) keys() error {
 			return fmt.Errorf("%s says it is kept by %q, not by %q", h.Code, keeper, row.keeper)
 		case h.Cover != nil && h.Cover.FolderID != h.ID:
 			return fmt.Errorf("%s has a cover of folder %d", h.Code, h.Cover.FolderID)
+		case h.Seal != nil && h.Seal.FolderID != h.ID:
+			return fmt.Errorf("%s has a seal of folder %d", h.Code, h.Seal.FolderID)
 		}
 
 		for _, p := range h.Pages {
@@ -961,6 +1070,7 @@ func (g *gardener) load(how move) error {
 	whole := func(q *ant.Query[Folder]) *ant.Query[Folder] {
 		return q.IncludeOne(&Folders.Keeper).
 			IncludeOne(&Folders.Cover).
+			IncludeOne(&Folders.Seal).
 			Include(&Folders.Pages).
 			OrderBy(&Folders.ID)
 	}
@@ -1047,6 +1157,15 @@ func (g *gardener) compare() error {
 		got.covers[c.Code] = coverRow{codes[c.FolderID], c.Art}
 	}
 
+	seals, err := g.db.Seals.NoTracking().All(g.ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, s := range seals {
+		got.seals[codes[s.FolderID]] = s.Text
+	}
+
 	if have, want := got.String(), g.stored.String(); have != want {
 		return fmt.Errorf("the database holds\n%s\nand should hold\n%s", have, want)
 	}
@@ -1121,6 +1240,7 @@ func grow(ctx context.Context, root *GraphDB, count *counter, steps []graphStep)
 	for _, statement := range []string{
 		"DELETE FROM pages",
 		"DELETE FROM covers",
+		"DELETE FROM seals",
 		"UPDATE folders SET parent_id = NULL",
 		"DELETE FROM folders",
 		"DELETE FROM keepers",

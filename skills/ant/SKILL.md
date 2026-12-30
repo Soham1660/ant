@@ -180,7 +180,9 @@ func vips(ctx context.Context, accounts *ant.Table[Account]) ([]string, error) {
   insert. A key of another type, such as `uuid.UUID` or `string`, is yours to fill:
   set it, generate it in `Configure` with `ant.GenerateKey(b, &Docs.ID, uuid.New)`, or
   give it a default (`ant:"default=gen_random_uuid()"`). Inserting one at its zero
-  value returns `ant.ErrZeroKey`. For keys that sort by time, even within one
+  value returns `ant.ErrZeroKey`. So does inserting a row whose key is also the foreign
+  key to its parent (`b.Key(&Profiles.UserID)`) with neither that key nor the parent
+  set: save it through the relation, or set the key. For keys that sort by time, even within one
   millisecond, generate with `ids.UUIDv7[uuid.UUID]` (package `ant/ids`): a
   `uuid.UUID` key is a `uuid` column, while a `string` key, such as one `ids.UUID`
   fills, is a `text` column. An app's own base struct, embedded in every model, can
@@ -580,8 +582,9 @@ err = session.SaveChanges(ctx)
   (`WHERE deleted_at IS NULL`). A target-side `Eq` in a relation `Where` assigns its
   value when the relation gains a row; other scope conditions only filter reads.
   An unmoved loaded relation does not reapply the scope over explicit edits. A relation
-  `Where` may use `ant.Has`, `ant.CountRelated` or a subquery (`ant.From`) on any
-  model, its own too; one that leads back to the same relation is `ErrBadSchema` at `Open`.
+  `Where` may use `ant.Has`, `ant.CountRelated` or a subquery on any model, its own too;
+  a query for it starts from a zero table, as `var drawers ant.Table[Drawer]` in
+  `ant.InSub(&Drawers.ID, ant.SubOf(drawers.Where(...), &Drawers.ID))`. One that leads back to the same relation is `ErrBadSchema` at `Open`.
 - `NoTracking()` on a query skips tracking for read-only work and is faster. `Each`,
   `Column`, `Omit`, `Raw`, `Select` and `Project` results are never tracked, so
   changing them saves nothing. `With` rows are tracked; their computed fields are
