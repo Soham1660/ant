@@ -50,9 +50,8 @@ type node struct {
 	// vacate make, which the unit may write into as into the entity itself.
 	scratch bool
 	walked  bool // its relations were followed, as InsertOnly's are not
-	// reconciled says its relations were matched with what they held, which is
-	// done once for each entry, wherever its entity moves after.
-	reconciled bool
+	// place says how far the matching of its relations with what they held got.
+	place place
 	// dropped says the unit let go of the node, as when its entry moved to
 	// another address, so it is no longer the node of its entity.
 	dropped bool
@@ -61,6 +60,18 @@ type node struct {
 	// when a later statement of the unit fails.
 	wrote bool
 }
+
+// place is how far a save got with a tracked entity: its relations are matched once,
+// and those of an element where the parent that holds it says it is by now. What it
+// held before is no guide, as memory that an append or a Delete left can hold the row
+// still, with the relations it had then, or another row.
+type place uint8
+
+const (
+	unseen  place = iota
+	inSlice       // in a relation of an entity that was matched
+	matched       // with its relations matched
+)
 
 // nodeWrite is the part of a node that only a node with a link to fill or a
 // relation's values to write has.
@@ -77,6 +88,10 @@ type nodeWrite struct {
 	// it holds. Only that key and the scope are written, so a save checks that
 	// nothing else the application set there is lost.
 	child bool
+	// shared says the key of an untracked row is that of the parent whose relation holds
+	// it, and was the application's to give. Nothing tells a new row from a stored one
+	// then, so the save looks: seek.
+	shared bool
 	// whole says to write every field and no relation, as Table.Update does, tracked
 	// or not. The row is found among those the model's queries see.
 	whole bool
@@ -91,6 +106,11 @@ func (n *node) first() bool { return n.writing != nil && n.writing.first }
 
 // whole reports whether n is written whole, as Table.Update does.
 func (n *node) whole() bool { return n.writing != nil && n.writing.whole }
+
+// shared reports whether n may be a new row or a stored one, which seek settles.
+func (n *node) shared() bool {
+	return n.writing != nil && n.writing.shared && !n.insert && !n.remove
+}
 
 // links returns the foreign keys to fill before writing n.
 func (n *node) links() []fkLink {
@@ -314,11 +334,21 @@ type unit struct {
 	alone, resumed bool
 	// held holds the rows the relations of tracked entities hold now, other
 	// than parents, made the first time a has-one relation lets go of one.
-	held map[rowID]bool
+	held map[rowID]unsafe.Pointer
+	// began holds the tracked entities as the save found them, before any was matched
+	// with where it is now, and claimed where relations hold rows: claims.
+	began   []*node
+	claimed map[rowID]claim
 	// elements finds the unit's entities again if a rollback undoes it. It is made
 	// by the first insert in a transaction that may, and not kept in the unit
 	// itself, which would then be on the heap for every save.
 	elements *elements
+	// keyed holds the parts of a key that the unit gave the elements of a loaded
+	// relation, by element: completeKeys.
+	keyed map[unsafe.Pointer][]*meta.Field
+	// placed holds the addresses of the elements that the slices of tracked entities
+	// hold: adopt.
+	placed map[unsafe.Pointer]bool
 	// steps holds what keyStep said of each table, where the database has one.
 	steps map[*meta.Model]int64
 	// spare and given are where writing takes the write parts of nodes from:
@@ -411,7 +441,7 @@ func (u *unit) add(model *meta.Model, entity unsafe.Pointer) *node {
 		return n
 	}
 
-	n := &node{model: model, entity: entity}
+	n := &node{model: model, entity: entity, stamped: slices.Clone(u.keyed[entity])}
 
 	if entry := u.s.tracker.Get(entity); entry != nil && entry.Holds(entity) {
 		n.entry = entry
@@ -500,26 +530,18 @@ func (u *unit) collect() error {
 		n.hold(e)
 	}
 
-	claimed, err := u.claims()
-	if err != nil {
+	u.began = slices.Clone(u.order)
+
+	if err := u.reconcileAll(u.began); err != nil {
 		return err
 	}
 
-	// An element that its parent's reconciling moved has a new node, whose own
-	// relations are still to be reconciled.
-	for left := slices.Clone(u.order); len(left) > 0; left = u.unreconciled() {
-		for _, n := range left {
-			if u.current(n) && n.entry != nil && !n.reconciled {
-				n.reconciled = true
-
-				if err := u.reconcile(n, claimed); err != nil {
-					return err
-				}
-			}
-		}
+	if err := u.adopt(); err != nil {
+		return err
 	}
 
-	if err := u.adopt(); err != nil {
+	// Those it found have relations of their own.
+	if err := u.reconcileAll(u.unmatched()); err != nil {
 		return err
 	}
 
@@ -531,27 +553,85 @@ func (u *unit) collect() error {
 		}
 	}
 
+	var left []*track.Entry
+
 	for _, n := range u.order {
-		if n.entry != nil && n.entity == n.entry.Entity && !n.remove && n.entry.KeyChanged() {
+		if n.entry == nil || n.entity != n.entry.Entity || n.remove || !n.entry.KeyChanged() {
+			continue
+		}
+
+		// The memory an element left when its slice got shorter is cleared. Nothing
+		// is known of its row there, which was in no relation that was loaded.
+		if !n.entry.Element() || u.placed[n.entity] || !awaitsKey(n.model, n.entity) {
 			return fmt.Errorf("%w: %s", ErrKeyChanged, n.model.Type.Name())
+		}
+
+		left = append(left, n.entry)
+	}
+
+	for _, entry := range left {
+		u.vacate(entry)
+	}
+
+	return nil
+}
+
+// reconcileAll matches the relations of the tracked entities in left, and of those that
+// this finds, from the top down: an element after the parent whose slice holds it,
+// which moves its entry to where it is. One that no parent the tracker knows holds
+// comes last.
+func (u *unit) reconcileAll(left []*node) error {
+	for ; len(left) > 0; left = u.unmatched() {
+		found, err := u.reconcileThose(left, true)
+		if err == nil && !found {
+			found, err = u.reconcileThose(left, false)
+		}
+
+		if err != nil || !found {
+			return err
 		}
 	}
 
 	return nil
 }
 
-// unreconciled returns the nodes of tracked entities whose relations were not
-// reconciled yet.
-func (u *unit) unreconciled() []*node {
+// reconcileThose matches the relations of the entities in left, or with placed set only
+// of those whose place is known, and reports whether there were any.
+func (u *unit) reconcileThose(left []*node, placed bool) (found bool, err error) {
+	for _, n := range left {
+		if n.entry == nil || n.place == matched || !u.current(n) ||
+			placed && n.entry.Element() && n.place != inSlice || n.elsewhere() {
+			continue
+		}
+
+		n.place, found = matched, true
+
+		if err := u.reconcile(n); err != nil {
+			return false, err
+		}
+	}
+
+	return found, nil
+}
+
+// unmatched returns the nodes of tracked entities whose relations are still to be
+// matched.
+func (u *unit) unmatched() []*node {
 	var out []*node
 
 	for _, n := range u.order {
-		if n.entry != nil && !n.reconciled && !n.scratch {
+		if n.entry != nil && n.place != matched && !n.scratch {
 			out = append(out, n)
 		}
 	}
 
 	return out
+}
+
+// elsewhere reports whether n's entry has relations to match and n's memory holds
+// another row than the entry's.
+func (n *node) elsewhere() bool {
+	return (len(n.entry.Members) > 0 || len(n.entry.Parents) > 0) && !n.entry.Holds(n.entity)
 }
 
 // current reports whether n has not been replaced during reconciliation. Only
@@ -567,52 +647,308 @@ type claim struct {
 	leaving bool
 }
 
-// claims finds, by key, the entity that each relation of a tracked entity holds,
-// so a row moved to another parent is not mistaken for one removed. A relation
-// counts whether it was loaded or not, and a parent whether it is new or not,
-// so a child moved to a parent added in this save, or to one whose relation was
-// never loaded, is moved there.
+// claims finds, by key, the entity that each relation of an entity this save
+// reaches holds, so a row moved to another parent is not mistaken for one removed. A
+// relation counts whether it was loaded or not, and a parent whether it is new or
+// not, so a child moved to a parent added in this save, or to one whose relation was
+// never loaded, is moved there. Only a save that misses a row looks for it, and by
+// then other rows may have been matched, so it looks through the entities as they
+// were found.
 func (u *unit) claims() (map[rowID]claim, error) {
-	claimed := map[rowID]claim{}
+	if u.claimed != nil {
+		return u.claimed, nil
+	}
 
-	for _, n := range u.order {
+	u.claimed = map[rowID]claim{}
+
+	return u.claimed, u.reach(
+		u.began,
+		func(n *node, r *meta.Relation, link meta.Link, entity unsafe.Pointer) {
+			if r.Kind != meta.Many || r.Pivot != nil {
+				return
+			}
+
+			if key, ok := link.Target.KeyOf(entity); ok {
+				row := rowID{link.Target, key}
+				if _, held := u.claimed[row]; !held || !n.remove {
+					u.claimed[row] = claim{entity, n.remove}
+				}
+			}
+		},
+	)
+}
+
+// search follows relations from the tracked entities of a save, as the save does: a
+// new parent can be known only from the slice or the pointer of another.
+type search struct {
+	u *unit
+	// visit is given each entity a relation holds, with the tracked node that holds it,
+	// or that led to the untracked one that does.
+	visit func(n *node, r *meta.Relation, link meta.Link, entity unsafe.Pointer)
+	// at and rows find the tracked nodes, by address and those of elements by row.
+	at   map[unsafe.Pointer]*node
+	rows map[rowID]*node
+	// found has the nodes whose entity a relation holds, and seen the entities whose
+	// relations were followed.
+	found map[*node]bool
+	seen  map[unsafe.Pointer]bool
+}
+
+// reach calls visit with every entity that a relation of the tracked ones among from
+// holds, and with what those hold in turn.
+//
+// It goes by the memory the application uses. An element of a slice is where its
+// parent's slice has it, and the place it was tracked at counts only if no relation
+// holds its row: after an append or a cut made a new slice, the old one still holds the
+// element with everything that was in it.
+func (u *unit) reach(
+	from []*node,
+	visit func(n *node, r *meta.Relation, link meta.Link, entity unsafe.Pointer),
+) error {
+	s := &search{
+		u:     u,
+		visit: visit,
+		at:    make(map[unsafe.Pointer]*node, len(from)),
+		rows:  map[rowID]*node{},
+		found: map[*node]bool{},
+		seen:  make(map[unsafe.Pointer]bool, len(from)),
+	}
+
+	var elements []*node
+
+	for _, n := range from {
 		if n.entry == nil {
 			continue
 		}
 
-		for _, r := range n.model.Relations {
-			if r.Kind != meta.Many || r.Pivot != nil || r.Empty(n.entity) {
-				continue
-			}
+		s.at[n.entity] = n
 
-			link, err := linkFor(r)
-			if err != nil {
-				return nil, err
-			}
+		if !n.entry.Element() {
+			continue
+		}
 
-			for _, entity := range r.Related(n.entity) {
-				if key, ok := link.Target.KeyOf(entity); ok {
-					row := rowID{link.Target, key}
-					if _, held := claimed[row]; !held || !n.remove {
-						claimed[row] = claim{entity, n.remove}
-					}
+		elements = append(elements, n)
+
+		if key, ok := n.entry.OriginalKey(); ok {
+			s.rows[rowID{n.model, key}] = n
+		}
+	}
+
+	// What a parent that stays holds is no part of one that goes.
+	for _, remove := range []bool{false, true} {
+		for _, n := range from {
+			if n.entry != nil && !n.entry.Element() && n.remove == remove {
+				if err := s.follow(n, n.model, n.entity); err != nil {
+					return err
 				}
 			}
 		}
 	}
 
-	return claimed, nil
+	// The rest are elements that left their slice, or whose parent isn't tracked. One
+	// that another of them holds is found from there, if it is in no circle.
+	rest := slices.DeleteFunc(elements, func(n *node) bool {
+		return s.found[n] || !n.entry.Holds(n.entity)
+	})
+
+	held := map[*node]bool{}
+
+	for _, n := range rest {
+		for _, r := range n.model.Relations {
+			for _, entity := range r.Related(n.entity) {
+				if other := s.node(meta.OfType(r.Target), entity); other != nil && other != n {
+					held[other] = true
+				}
+			}
+		}
+	}
+
+	for _, below := range []bool{false, true} {
+		for _, n := range rest {
+			if held[n] == below && !s.found[n] {
+				if err := s.follow(n, n.model, n.entity); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// node returns the tracked node of the entity a relation holds, or nil: the one tracked
+// there, or that of an element with its row, which moved.
+func (s *search) node(model *meta.Model, entity unsafe.Pointer) *node {
+	if n := s.at[entity]; n != nil && n.entry.Holds(entity) {
+		return n
+	}
+
+	key, ok := model.KeyOf(entity)
+	if !ok {
+		return nil
+	}
+
+	return s.rows[rowID{model, key}]
+}
+
+// follow visits what the relations of entity hold. It is n's, or was found from there.
+func (s *search) follow(n *node, model *meta.Model, entity unsafe.Pointer) error {
+	if s.seen[entity] {
+		return nil
+	}
+
+	s.seen[entity] = true
+
+	if !n.remove {
+		if err := s.u.completeKeys(model, entity); err != nil {
+			return err
+		}
+	}
+
+	for _, r := range model.Relations {
+		if r.Pivot != nil && r.Pivot.ReadOnly || r.Empty(entity) {
+			continue
+		}
+
+		link, err := linkFor(r)
+		if err != nil {
+			return err
+		}
+
+		for _, related := range r.Related(entity) {
+			s.visit(n, r, link, related)
+
+			next := s.node(link.Target, related)
+			if next == nil {
+				next = n
+			} else {
+				s.found[next] = true
+			}
+
+			if err := s.follow(next, link.Target, related); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// completeKeys gives the rows in entity's relations the part of their key that is the
+// key of entity, where they leave it out, as an element decoded from a request body
+// does: {FolderID, Number} with only the Number. Which row such an element is
+// can't be told without it, and one taken for a new row would be inserted while
+// the row it stands for is still there.
+//
+// It writes into the entities, so each value is taken back if the save fails, and
+// once a dry unit is planned.
+func (u *unit) completeKeys(model *meta.Model, entity unsafe.Pointer) error {
+	for _, r := range model.Relations {
+		if r.Pivot != nil || r.ThroughKey != nil || r.Pick != nil || r.Empty(entity) {
+			continue
+		}
+
+		link, err := linkFor(r)
+		if err != nil {
+			return err
+		}
+
+		if link.BelongsTo || !link.Foreign.Primary {
+			continue
+		}
+
+		for _, child := range r.Related(entity) {
+			given, err := completeKey(r, link, entity, child)
+			if err != nil {
+				return err
+			}
+
+			if len(given) > 0 {
+				u.gaveKey(child, given)
+			}
+		}
+	}
+
+	return nil
+}
+
+// completeKey fills the part of child's key that refers to parent, which holds
+// child in its relation r, if it is empty and parent has a key to give. It returns
+// the fields it filled.
+func completeKey(
+	r *meta.Relation,
+	link meta.Link,
+	parent, child unsafe.Pointer,
+) ([]*meta.Field, error) {
+	if !link.Foreign.Primary || !link.Foreign.Value(child).IsZero() ||
+		link.Local.Value(parent).IsZero() {
+		return nil, nil
+	}
+
+	key, ok := link.Local.Key(parent)
+	if !ok {
+		return nil, nil
+	}
+
+	if err := setKey(link.Foreign, child, key, link.Local.Sensitive); err != nil {
+		return nil, fmt.Errorf("ant: set foreign key %s: %w", link.Foreign.Name, err)
+	}
+
+	given := []*meta.Field{link.Foreign}
+
+	if f := r.MorphField; f != nil && f.Primary && f.Value(child).IsZero() {
+		f.Value(child).Set(reflect.ValueOf(r.MorphValue))
+
+		given = append(given, f)
+	}
+
+	return given, nil
+}
+
+// gaveKey notes that the unit filled parts of entity's key, which were empty.
+func (u *unit) gaveKey(entity unsafe.Pointer, parts []*meta.Field) {
+	if u.keyed == nil {
+		u.keyed = map[unsafe.Pointer][]*meta.Field{}
+	}
+
+	u.keyed[entity] = append(u.keyed[entity], parts...)
+
+	if n := u.nodes[entity]; n != nil {
+		n.stamped = append(n.stamped, parts...)
+	}
+}
+
+// plan reports whether the unit would write anything, and changes no entity.
+func (u *unit) plan() (bool, error) {
+	u.dry = true
+
+	defer func() {
+		for entity, fields := range u.keyed {
+			for _, f := range fields {
+				f.Value(entity).SetZero()
+			}
+		}
+	}()
+
+	if err := u.collect(); err != nil {
+		return false, err
+	}
+
+	return u.writesAnything(), nil
 }
 
 // adopt finds the elements that moved with a relation slice of a parent whose
 // members the tracker has no record of, as one detached and attached again:
 // reconcile follows the moves of the members it knows, and this the rest. An
 // element no entry holds, whose row a tracked element held at an address that
-// no tracked parent's relation holds any more, is that element moved, and its
-// entry goes with it. Without this the edit made to it would be lost, since the
-// entry would compare its old memory, which nothing changes, with its snapshot.
+// no tracked parent's relation holds any more, or that holds another row by now, is
+// that element moved, and its entry goes with it. Without this the edit made to it
+// would be lost, since the entry would compare its old memory, which nothing
+// changes, with its snapshot.
 func (u *unit) adopt() error {
 	held := map[unsafe.Pointer]bool{}
+	u.placed = held
+
 	added := u.addedAlone()
 	u.forgetCleared(added)
 
@@ -645,7 +981,8 @@ func (u *unit) adopt() error {
 			for _, entity := range r.Related(n.entity) {
 				held[entity] = true
 
-				if u.s.tracker.Get(entity) != nil {
+				at := u.s.tracker.Get(entity)
+				if at != nil && (at.Holds(entity) || awaitsKey(link.Target, entity)) {
 					continue
 				}
 
@@ -679,17 +1016,24 @@ func (u *unit) adopt() error {
 
 	for _, n := range u.order {
 		e := n.entry
-		if e == nil || !e.Element() && !n.insert || held[e.Entity] || !u.current(n) || n.remove {
+		if e == nil || !e.Element() && !n.insert || !u.current(n) || n.remove {
 			continue
 		}
 
-		// Memory cleared or reused since says nothing of the entry's row: a
-		// cleared element has the zero key, as a new one does.
-		if !e.Holds(e.Entity) || awaitsKey(n.model, e.Entity) {
-			continue
+		var (
+			key any
+			ok  bool
+		)
+
+		switch stays := e.Holds(e.Entity); {
+		case !stays && !n.insert:
+			// The memory was cleared or holds another row by now, as when the slice
+			// got shorter, and the row is the one it was tracked for.
+			key, ok = e.OriginalKey()
+		case stays && !held[e.Entity] && !awaitsKey(n.model, e.Entity):
+			key, ok = e.Model.KeyOf(e.Entity)
 		}
 
-		key, ok := e.Model.KeyOf(e.Entity)
 		if !ok {
 			continue
 		}
@@ -709,7 +1053,7 @@ func (u *unit) adopt() error {
 	}
 
 	for _, o := range untracked {
-		if u.nodes[o.entity] != nil {
+		if n := u.nodes[o.entity]; n != nil && (n.entry == nil || n.entry.Holds(o.entity)) {
 			continue
 		}
 
@@ -885,7 +1229,17 @@ func digest(model *meta.Model, skip *meta.Field, entity unsafe.Pointer) string {
 }
 
 // reconcile matches a parent's loaded relations against what they hold now.
-func (u *unit) reconcile(n *node, claimed map[rowID]claim) error {
+func (u *unit) reconcile(n *node) error {
+	// An entry that moved to an element of its parent is seen here first with the
+	// relations the element holds.
+	if !n.remove {
+		if err := u.completeKeys(n.model, n.entity); err != nil {
+			return err
+		}
+	}
+
+	defer u.holds(n)
+
 	for r, members := range n.entry.Members {
 		link, err := linkFor(r)
 		if err != nil {
@@ -940,10 +1294,17 @@ func (u *unit) reconcile(n *node, claimed map[rowID]claim) error {
 				continue
 			}
 
+			claimed, err := u.claims()
+			if err != nil {
+				return err
+			}
+
 			if to, moved := claimed[rowID{link.Target, key}]; moved {
 				u.relocate(entry, to.entity)
 
-				if !to.leaving {
+				// The entry takes over what was asked for at its new place: a row
+				// removed there is deleted, though its parent goes as well.
+				if !to.leaving || entry.State == track.Deleted {
 					continue
 				}
 			}
@@ -967,7 +1328,16 @@ func (u *unit) reconcile(n *node, claimed map[rowID]claim) error {
 			return err
 		}
 
-		if link.BelongsTo || holdsRow(r, link, n.entity, key) {
+		if link.BelongsTo {
+			continue
+		}
+
+		if entity := rowOf(r, link, n.entity, key); entity != nil {
+			// What a removed parent holds goes with it, or is the database's to unlink.
+			if !n.remove {
+				u.replaced(link, key, entity)
+			}
+
 			continue
 		}
 
@@ -979,15 +1349,50 @@ func (u *unit) reconcile(n *node, claimed map[rowID]claim) error {
 	return nil
 }
 
-// holdsRow reports whether entity's relation r holds the row with the key.
-func holdsRow(r *meta.Relation, link meta.Link, entity unsafe.Pointer, key any) bool {
+// holds notes which entities are where n's slices have them.
+func (u *unit) holds(n *node) {
+	for _, r := range n.model.Relations {
+		if r.Kind != meta.Many || r.Empty(n.entity) {
+			continue
+		}
+
+		for _, entity := range r.Related(n.entity) {
+			if m := u.nodes[entity]; m != nil && m.place == unseen {
+				m.place = inSlice
+			}
+		}
+	}
+}
+
+// rowOf returns the entity that relation r of entity holds for the row with the
+// key, or nil.
+func rowOf(r *meta.Relation, link meta.Link, entity unsafe.Pointer, key any) unsafe.Pointer {
 	for _, related := range r.Related(entity) {
 		if k, ok := link.Target.KeyOf(related); ok && k == key {
-			return true
+			return related
 		}
 	}
 
-	return false
+	return nil
+}
+
+// replaced takes the entry of a row that a has-one relation still holds to where
+// the relation holds it now, if the application put another struct with the same
+// key in its place: the values of that one are the row's, as those of an element
+// put in a slice are.
+func (u *unit) replaced(link meta.Link, key any, entity unsafe.Pointer) {
+	if u.s.tracker.Get(entity) != nil {
+		return
+	}
+
+	// An element of a slice elsewhere is an instance of its own, and a row that is
+	// deleted is not brought back by a struct with its key.
+	entry := u.s.tracker.Find(link.Target, key)
+	if entry == nil || entry.Element() || entry.State == track.Deleted {
+		return
+	}
+
+	u.relocate(entry, entity)
 }
 
 // letGo settles the row a has-one relation held when last loaded or saved, and
@@ -1005,51 +1410,41 @@ func (u *unit) letGo(link meta.Link, key any) error {
 		return err
 	}
 
-	if !held[rowID{link.Target, key}] {
+	if entity := held[rowID{link.Target, key}]; entity != nil {
+		// It can be another struct for the row there, put in its place first.
+		u.replaced(link, key, entity)
+	} else {
 		u.writing(u.orphan(link, entry)).first = true
 	}
 
 	return nil
 }
 
-// heldRows returns the rows the relations of tracked entities hold now, other
-// than their parents. Like claims, it sees the relations of tracked entities,
-// new or loaded.
-func (u *unit) heldRows() (map[rowID]bool, error) {
+// heldRows returns where the relations this save follows hold rows now, other than
+// their parents. Like claims, it sees the relations of new entities and loaded ones.
+func (u *unit) heldRows() (map[rowID]unsafe.Pointer, error) {
 	if u.held != nil {
 		return u.held, nil
 	}
 
-	u.held = map[rowID]bool{}
+	u.held = map[rowID]unsafe.Pointer{}
 
-	for _, n := range u.order {
-		if n.entry == nil || n.remove || !u.current(n) {
-			continue
-		}
+	kept := slices.DeleteFunc(slices.Clone(u.order), func(n *node) bool {
+		return n.remove || !u.current(n)
+	})
 
-		for _, r := range n.model.Relations {
-			if r.Pivot != nil || r.Empty(n.entity) {
-				continue
+	return u.held, u.reach(
+		kept,
+		func(_ *node, r *meta.Relation, link meta.Link, entity unsafe.Pointer) {
+			if r.Pivot != nil || link.BelongsTo {
+				return
 			}
 
-			link, err := linkFor(r)
-			if err != nil {
-				return nil, err
+			if key, ok := link.Target.KeyOf(entity); ok {
+				u.held[rowID{link.Target, key}] = entity
 			}
-
-			if link.BelongsTo {
-				continue
-			}
-
-			for _, entity := range r.Related(n.entity) {
-				if key, ok := link.Target.KeyOf(entity); ok {
-					u.held[rowID{link.Target, key}] = true
-				}
-			}
-		}
-	}
-
-	return u.held, nil
+		},
+	)
 }
 
 // vacate lets go of the node of a target unlinked from a many-to-many relation
@@ -1124,10 +1519,11 @@ func (u *unit) walk(n *node) error {
 
 		// A pointer that held a parent when last loaded or saved, and is empty
 		// now, unlinks; one that was empty then leaves the key to the
-		// application, which may have set it directly.
+		// application, which may have set it directly. So does one emptied with a
+		// new key set beside it, as a row overwritten with a request body has.
 		if n.entry != nil && r.Kind == meta.One {
 			if parent, loaded := n.entry.Parents.Of(r); loaded && parent != nil && link.BelongsTo &&
-				r.Empty(n.entity) && nullable(link.Local) {
+				r.Empty(n.entity) && nullable(link.Local) && !n.rekeyed(link.Local) {
 				u.unlink(n, link.Local)
 			}
 		}
@@ -1146,6 +1542,15 @@ func (u *unit) unlink(n *node, f *meta.Field) {
 	default:
 		v.SetZero()
 	}
+}
+
+// rekeyed reports whether the application gave n's foreign key f another value than
+// its row has.
+func (n *node) rekeyed(f *meta.Field) bool {
+	key, set := f.Key(n.entity)
+	stored, had := n.entry.OriginalKeyOf(f)
+
+	return set && (!had || key != stored)
 }
 
 func (u *unit) tracksRelation(n *node, r *meta.Relation) bool {
@@ -1169,13 +1574,17 @@ func (u *unit) relocate(entry *track.Entry, entity unsafe.Pointer) {
 
 	n := u.add(entry.Model, entity)
 	n.hold(entry)
-	n.reconciled = stale != nil && stale.reconciled
+	n.place = inSlice
+
+	if stale != nil && stale.place == matched {
+		n.place = matched
+	}
 
 	if removed != nil {
 		// Its copy holds no relations to match, and it is only deleted.
 		n := u.add(removed.Model, removed.Entity)
 		n.hold(removed)
-		n.reconciled = true
+		n.place = matched
 	}
 }
 
@@ -1205,13 +1614,18 @@ func (u *unit) follow(n *node, r *meta.Relation, link meta.Link, entity unsafe.P
 	unmoved := u.unmoved(n, r, link, entity)
 
 	// A target that was linked when last seen is a row, also with a key the
-	// application chose.
-	if !seen && other.entry == nil && isNew(link.Target, entity) && (r.Pivot == nil || !unmoved) {
+	// application chose. One whose key the unit filled in came without, so it is new.
+	if !seen && other.entry == nil && (r.Pivot == nil || !unmoved) &&
+		(isNew(link.Target, entity) || len(u.keyed[entity]) > 0) {
 		other.insert = true
 	}
 
 	if r.Pivot == nil && !link.BelongsTo && other.entry == nil && !other.insert {
 		u.writing(other).child = true
+
+		if link.Foreign.Primary && n.entry != nil && !n.insert {
+			u.writing(other).shared = true
+		}
 	}
 
 	switch {
@@ -1230,6 +1644,10 @@ func (u *unit) follow(n *node, r *meta.Relation, link meta.Link, entity unsafe.P
 			parent: n,
 			target: other,
 		})
+	case link.BelongsTo && n.entry == nil && n.linksTo(link.Local):
+		// The parent whose relation holds an untracked copy of a row has the say
+		// over the pointer that came with the copy, which still names the parent it
+		// was read with.
 	case link.BelongsTo:
 		w := u.writing(n)
 		w.links = append(w.links, fkLink{other, link.Local, link.Foreign})
@@ -1770,7 +2188,7 @@ func (u *unit) writes() int {
 	count := len(u.pivots)
 
 	for _, n := range u.order {
-		if n.insert || n.remove || n.forced || n.whole() || len(n.links()) > 0 ||
+		if n.insert || n.remove || n.forced || n.whole() || n.relinks() ||
 			len(n.scoped()) > 0 ||
 			n.changed != nil ||
 			n.entry != nil && n.entity == n.entry.Entity && n.entry.Dirty() {
@@ -1785,6 +2203,27 @@ func (u *unit) writes() int {
 	}
 
 	return count
+}
+
+// relinks reports whether a link may write n: one that gives a tracked row the key it
+// has does not. An untracked row counts with any, as its save is refused if it holds
+// values that would be lost.
+func (n *node) relinks() bool {
+	if n.entry == nil {
+		return len(n.links()) > 0
+	}
+
+	return slices.ContainsFunc(n.links(), func(l fkLink) bool {
+		return l.parent.insert || n.changes(l)
+	})
+}
+
+// changes reports whether l gives n another foreign key than it has.
+func (n *node) changes(l fkLink) bool {
+	key, ok := l.source.Key(l.parent.entity)
+	current, set := l.field.Key(n.entity)
+
+	return ok && (!set || current != key)
 }
 
 // readsBack reports whether a row the unit writes is read back by a statement of
@@ -1817,9 +2256,10 @@ func (u *unit) readsBack() bool {
 }
 
 // writesAnything reports whether running the unit would write a row, which
-// HasChanges asks. writes counts each node with a foreign key to set, which
-// suits choosing a transaction; here a key that already holds its parent's does
-// not count, since assignForeignKeys leaves it and nothing is written.
+// HasChanges asks. writes counts an untracked row with a foreign key to set, which may
+// have to be checked; here a key that already holds its parent's does not count, since
+// assignForeignKeys leaves it and nothing is written. If the key is the row's own too,
+// the row may be new, which only the database can tell.
 func (u *unit) writesAnything() bool {
 	if len(u.pivots) > 0 {
 		return true
@@ -1831,15 +2271,12 @@ func (u *unit) writesAnything() bool {
 			return true
 		}
 
-		if len(n.linked()) > 0 || len(n.scoped()) > 0 {
+		if len(n.linked()) > 0 || len(n.scoped()) > 0 || n.shared() {
 			return true
 		}
 
-		for _, l := range n.links() {
-			key, ok := l.source.Key(l.parent.entity)
-			if current, set := l.field.Key(n.entity); ok && (!set || current != key) {
-				return true
-			}
+		if slices.ContainsFunc(n.links(), n.changes) {
+			return true
 		}
 	}
 
@@ -1848,6 +2285,12 @@ func (u *unit) writesAnything() bool {
 
 // run writes the unit in one transaction and updates the tracker.
 func (u *unit) run(ctx context.Context) error {
+	if err := u.seek(ctx); err != nil {
+		u.failed(ctx, false)
+
+		return err
+	}
+
 	order, err := u.sorted()
 	if err != nil {
 		return err
@@ -1893,15 +2336,11 @@ func (u *unit) run(ctx context.Context) error {
 
 	// A save that panics leaves the entities as one that fails, for a caller that
 	// recovers and saves again, unless its writes were committed first (#779).
-	var settled bool
+	var returned, settled bool
 
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			if !settled {
-				u.failed(ctx, standing)
-			}
-
-			panic(recovered)
+		if !returned && !settled {
+			u.failed(ctx, standing)
 		}
 	}()
 
@@ -1979,9 +2418,10 @@ func (u *unit) run(ctx context.Context) error {
 			u.saved(ctx)
 		},
 	)
-	if err != nil {
-		settled = true
 
+	returned = true
+
+	if err != nil {
 		u.failed(ctx, standing)
 
 		if f := u.s.settings.events.SaveFailed; f != nil && !u.clashed(err) {
@@ -2016,6 +2456,28 @@ func (u *unit) unsaveable(order []*node) error {
 	return nil
 }
 
+// linksTo reports whether a relation gives n its foreign key f.
+func (n *node) linksTo(f *meta.Field) bool {
+	return slices.ContainsFunc(n.links(), func(l fkLink) bool { return l.field == f })
+}
+
+// lacksKey reports whether the database is to generate key, the key of n, whose parents
+// are written. The key can be the foreign key to one of them as well, and is zero until
+// it is copied here: left to the database, the row would go to some other parent.
+func (n *node) lacksKey(key *meta.Field) (bool, error) {
+	if key == nil || !key.Generated {
+		return false, nil
+	}
+
+	if n.linksTo(key) {
+		if _, err := n.assignForeignKeys(); err != nil {
+			return false, err
+		}
+	}
+
+	return key.Value(n.entity).IsZero(), nil
+}
+
 // failed takes back what a save that did not finish put in the entities: the
 // keys, times and versions of the rows it did not write. With standing set, each
 // statement stands once it ran, so what was written is recorded.
@@ -2047,6 +2509,62 @@ func (u *unit) failed(ctx context.Context, standing bool) {
 	}
 }
 
+// seek settles which untracked rows with their parent's key as their own are new, such
+// as a Profile{UserID: user.ID} given to a loaded user: the key is the application's to
+// give, so it doesn't say, and no statement would write the row or miss it. One that is
+// not in the database, or that this save deletes, is inserted. It runs before the unit is
+// put in order, so that such an insert is like any other.
+func (u *unit) seek(ctx context.Context) error {
+	var sought []*node
+
+	for _, n := range u.order {
+		if n.shared() {
+			sought = append(sought, n)
+		}
+	}
+
+	if len(sought) == 0 {
+		return nil
+	}
+
+	known := map[rowID]*node{}
+
+	for _, n := range u.order {
+		if n.entry != nil && known[n.row()] == nil {
+			known[n.row()] = n
+		}
+	}
+
+	var unread []*node
+
+	for _, n := range sought {
+		switch other := known[n.row()]; {
+		case other == nil:
+			unread = append(unread, n)
+		case other.remove:
+			n.insert = true
+		default:
+			if err := n.loses(other.entity); err != nil {
+				return err
+			}
+
+			n.writing.child = false
+		}
+	}
+
+	return u.readChildren(ctx, u.s.exec, unread, func(n *node, row unsafe.Pointer) error {
+		if row == nil {
+			n.insert = true
+
+			return nil
+		}
+
+		n.writing.child = false
+
+		return n.loses(row)
+	})
+}
+
 // checkChildren refuses a save that would lose values of a row put into a
 // relation without being loaded, such as a line decoded from a request body: of
 // such a row only the foreign key and the relation's scope are written. A zero
@@ -2073,9 +2591,7 @@ func (u *unit) checkChildren(ctx context.Context, to exec.Executor) error {
 		}
 	}
 
-	var models []*meta.Model
-
-	unread := map[*meta.Model][]*node{}
+	var unread []*node
 
 	for _, n := range children {
 		if other := loaded[n.row()]; other != nil {
@@ -2086,6 +2602,33 @@ func (u *unit) checkChildren(ctx context.Context, to exec.Executor) error {
 			continue
 		}
 
+		unread = append(unread, n)
+	}
+
+	// A row that is not there is left to the update, which reports it.
+	return u.readChildren(ctx, to, unread, func(n *node, row unsafe.Pointer) error {
+		if row == nil {
+			return nil
+		}
+
+		return n.loses(row)
+	})
+}
+
+// readChildren reads the rows of untracked children, a statement for each model or for
+// as many as it can ask for, and calls check with each child and its row, or nil if the
+// database has none.
+func (u *unit) readChildren(
+	ctx context.Context,
+	to exec.Executor,
+	children []*node,
+	check func(n *node, row unsafe.Pointer) error,
+) error {
+	var models []*meta.Model
+
+	unread := map[*meta.Model][]*node{}
+
+	for _, n := range children {
 		if unread[n.model] == nil {
 			models = append(models, n.model)
 		}
@@ -2095,7 +2638,7 @@ func (u *unit) checkChildren(ctx context.Context, to exec.Executor) error {
 
 	for _, model := range models {
 		for batch := range slices.Chunk(unread[model], u.s.keyBatchSize()) {
-			if err := u.compareChildren(ctx, to, model, batch); err != nil {
+			if err := u.readChildrenOf(ctx, to, model, batch, check); err != nil {
 				return err
 			}
 		}
@@ -2114,7 +2657,7 @@ func (n *node) given() []*meta.Field {
 		switch {
 		case f == n.model.Version || f == n.model.Created || f == n.model.Updated:
 		case slices.Contains(n.linked(), f) || slices.Contains(n.scoped(), f):
-		case slices.ContainsFunc(n.links(), func(l fkLink) bool { return l.field == f }):
+		case n.linksTo(f):
 		case f.Value(n.entity).IsZero():
 		default:
 			out = append(out, f)
@@ -2124,14 +2667,13 @@ func (n *node) given() []*meta.Field {
 	return out
 }
 
-// compareChildren reads the rows of untracked children of model, and returns an
-// error for the first one that holds a value its row does not. A row that is
-// not there is left to the update, which reports it.
-func (u *unit) compareChildren(
+// readChildrenOf is readChildren for children of one model.
+func (u *unit) readChildrenOf(
 	ctx context.Context,
 	to exec.Executor,
 	model *meta.Model,
 	children []*node,
+	check func(n *node, row unsafe.Pointer) error,
 ) error {
 	// Only a row whose key ant or the database generates can be known to exist, so
 	// the key is one column.
@@ -2183,10 +2725,8 @@ func (u *unit) compareChildren(
 		}
 
 		for _, n := range children[:len(read.keys)] {
-			if row, ok := stored[n.row()]; ok {
-				if err := n.loses(row); err != nil {
-					return err
-				}
+			if err := check(n, stored[n.row()]); err != nil {
+				return err
 			}
 		}
 
@@ -2780,7 +3320,10 @@ func (u *unit) insertBatch(
 
 	key := first.model.Key() // nil for a composite key, which is never generated
 
-	generated := key != nil && key.Generated && key.Value(first.entity).IsZero()
+	generated, err := first.lacksKey(key)
+	if err != nil {
+		return nil, err
+	}
 
 	// A row that writes no column is DEFAULT VALUES, which is one row.
 	if !slices.ContainsFunc(first.model.Writable(), func(f *meta.Field) bool {
@@ -2809,12 +3352,18 @@ func (u *unit) insertBatch(
 	members := map[*node]bool{}
 
 	for _, n := range order {
-		if !n.insert || n.model != first.model || len(batch) == limit ||
-			(key != nil && key.Generated && key.Value(n.entity).IsZero()) != generated {
+		if !n.insert || n.model != first.model || len(batch) == limit {
 			break
 		}
 
 		if slices.ContainsFunc(n.links(), func(l fkLink) bool { return members[l.parent] }) {
+			break
+		}
+
+		// A parent that isn't in the batch comes before it, so its key is known.
+		if lacks, err := n.lacksKey(key); err != nil {
+			return nil, err
+		} else if lacks != generated {
 			break
 		}
 
@@ -3870,8 +4419,10 @@ func (u *unit) commit(ctx context.Context) {
 				added.Stored(n.written)
 			}
 
-			// Its relations are remembered below, as a loaded entity's are.
-			if added != nil && n.insert {
+			// Its relations are remembered below, as a loaded entity's are. A copy of a
+			// row moved to another parent still points to the one it left, which the
+			// next save would take for a change.
+			if added != nil {
 				n.entry = added
 			}
 		case entry == nil && wrote && !u.s.settings.tracking:
@@ -3946,6 +4497,12 @@ func (u *unit) remember(n *node) track.Change {
 		// An inserted entity's empty relation is left out, which costs nothing,
 		// as Complete says it is known all the same.
 		if _, known := oldMembers[r]; !known && (!entry.Complete || r.Empty(n.entity)) {
+			// Which rows it lacks is not known, and those it holds are elements all
+			// the same, which move with the slice.
+			for _, entity := range r.Related(n.entity) {
+				u.s.tracker.Member(entity)
+			}
+
 			continue
 		}
 
@@ -4028,6 +4585,8 @@ func (c *Context) SaveChanges(ctx context.Context) error {
 		u.alone, u.resumed = alone, resumed
 
 		if err := u.collect(); err != nil {
+			u.failed(ctx, false)
+
 			return err
 		}
 
