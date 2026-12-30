@@ -34,6 +34,7 @@ type (
 		Price     *int64
 		PartOf    *int64
 		Parts     []Book
+		Whole     *Book
 		DeletedAt ant.DeletedAt
 		Editor    *Writer
 		Topics    []Topic
@@ -59,6 +60,7 @@ func (Writer) Configure(b *ant.ModelBuilder[Writer]) {
 func (Book) Configure(b *ant.ModelBuilder[Book]) {
 	b.BelongsTo(&Books.Editor).ForeignKey(&Books.EditorID)
 	b.HasMany(&Books.Parts).ForeignKey(&Books.PartOf).NoForeignKey()
+	b.BelongsTo(&Books.Whole).ForeignKey(&Books.PartOf).NoForeignKey()
 	b.ManyToMany(&Books.Topics).Through("book_topics")
 }
 
@@ -616,6 +618,8 @@ type asker struct {
 	r  *rand.Rand
 	db *QueryDB
 	s  *shelf
+
+	sqlServer bool
 }
 
 func compareBool(a, b bool) int {

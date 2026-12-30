@@ -164,11 +164,17 @@ func (c checkOf[T]) cutDown(err error) error {
 
 // source is what the same questions are asked about on each model.
 type source[T any] struct {
-	table *ant.Table[T]
-	rows  func() []*T
-	where func() *pred[T]
-	order func() sorting[T]
-	row   func(*T) string
+	table     *ant.Table[T]
+	rows      func() []*T
+	where     func() *pred[T]
+	order     func() sorting[T]
+	row       func(*T) string
+	sqlServer bool
+
+	// recursive follows the relation of the model to itself, up or down, and reached
+	// does the same to rows.
+	recursive func(q *ant.Query[T], up bool) *ant.Query[T]
+	reached   func(from []*T, up bool) []*T
 }
 
 // window takes the rows from offset on, limit of them at most.
@@ -806,27 +812,65 @@ func (a *asker) bookKey() column[Book] {
 
 // ask makes a random question.
 func (a *asker) ask(ctx context.Context) check {
-	switch a.r.IntN(8) {
-	case 0, 1:
-		return ask(ctx, a.r, source[Writer]{
-			table: &a.db.Writers,
-			rows:  func() []*Writer { return a.s.writers },
-			where: func() *pred[Writer] { return a.writer(3, 2) },
-			order: func() sorting[Writer] {
-				columns := a.writerColumns()
+	writers := source[Writer]{
+		table: &a.db.Writers,
+		rows:  func() []*Writer { return a.s.writers },
+		where: func() *pred[Writer] { return a.writer(3, 2) },
+		order: func() sorting[Writer] {
+			columns := a.writerColumns()
 
-				return order(a.r, columns[1:], columns[0])
-			},
-			row: (*Writer).row,
-		})
+			return order(a.r, columns[1:], columns[0])
+		},
+		row:       (*Writer).row,
+		sqlServer: a.sqlServer,
+	}
+
+	books := source[Book]{
+		table:     &a.db.Books,
+		rows:      a.s.shown,
+		where:     func() *pred[Book] { return a.book(3, 2) },
+		order:     func() sorting[Book] { return order(a.r, a.bookColumns(), a.bookKey()) },
+		row:       (*Book).row,
+		sqlServer: a.sqlServer,
+		recursive: func(q *ant.Query[Book], up bool) *ant.Query[Book] {
+			if up {
+				return q.RecursiveOne(&Books.Whole)
+			}
+
+			return q.Recursive(&Books.Parts)
+		},
+		reached: func(from []*Book, up bool) []*Book {
+			out := once(from)
+
+			for i := 0; i < len(out); i++ {
+				for _, b := range a.s.shown() {
+					next := b.PartOf != nil && *b.PartOf == out[i].ID
+
+					if up {
+						next = out[i].PartOf != nil && *out[i].PartOf == b.ID
+					}
+
+					if next && !slices.Contains(out, b) {
+						out = append(out, b)
+					}
+				}
+			}
+
+			return out
+		},
+	}
+
+	switch a.r.IntN(11) {
+	case 10:
+		return a.changeComposed(ctx, books)
+	case 0, 1:
+		return ask(ctx, a.r, writers)
 	case 2, 3:
-		return ask(ctx, a.r, source[Book]{
-			table: &a.db.Books,
-			rows:  a.s.shown,
-			where: func() *pred[Book] { return a.book(3, 2) },
-			order: func() sorting[Book] { return order(a.r, a.bookColumns(), a.bookKey()) },
-			row:   (*Book).row,
-		})
+		return ask(ctx, a.r, books)
+	case 8:
+		return askComposed(ctx, a.r, writers)
+	case 9:
+		return askComposed(ctx, a.r, books)
 	case 4, 5:
 		return a.askBooks(ctx)
 	case 6:
@@ -860,7 +904,7 @@ func TestQueriesMatchAModel(t *testing.T) {
 				t.Fatalf("seed %d: %v", seed, err)
 			}
 
-			a := &asker{r, db, s}
+			a := &asker{r, db, s, target.Name == "sqlserver"}
 
 			for range 40 {
 				c := a.ask(ctx)
