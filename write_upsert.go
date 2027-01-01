@@ -86,6 +86,40 @@ type Conflict struct {
 	set     []qb.Assignment
 	nothing bool
 	err     error
+
+	// first is the first field named, and other the first of another model than
+	// first's. A conflict does not know its model until a table writes with it,
+	// and if the fields are of two models, one of them is wrong for any table.
+	first, other namedColumn
+}
+
+// namedColumn is a column with the model of the field that named it.
+type namedColumn struct {
+	model  *meta.Model
+	column string
+}
+
+// name records the model of a field the conflict names.
+func (c *Conflict) name(model *meta.Model, column string) {
+	switch {
+	case c.first.model == nil:
+		c.first = namedColumn{model, column}
+	case c.other.model == nil && model != c.first.model:
+		c.other = namedColumn{model, column}
+	}
+}
+
+// foreign returns an error if the conflict names a field of another model. Only
+// the column's name goes into the statement, so such a field wrote the column
+// of the table that shares its name (#852).
+func (c *Conflict) foreign(model *meta.Model) error {
+	for _, n := range [...]namedColumn{c.first, c.other} {
+		if n.model != nil && n.model != model {
+			return wrongField(n.model.Column(n.column), n.model, model)
+		}
+	}
+
+	return nil
 }
 
 // OnConflict names the column of the unique constraint. Add more with And.
@@ -102,6 +136,7 @@ func (c *Conflict) add(ref FieldRef) *Conflict {
 	}
 
 	n.columns = append(n.columns, ref.field.Column)
+	n.name(ref.model, ref.field.Column)
 
 	return &n
 }
@@ -134,6 +169,7 @@ func (c *Conflict) DoUpdate(fields ...FieldRef) *Conflict {
 		}
 
 		n.update = append(n.update, ref.field.Column)
+		n.name(ref.model, ref.field.Column)
 	}
 
 	return &n
@@ -152,6 +188,7 @@ func (c *Conflict) Set(assignments ...Assignment) *Conflict {
 		}
 
 		n.set = append(n.set, a.node)
+		n.name(a.model, a.node.Column)
 	}
 
 	return &n
@@ -167,6 +204,7 @@ func (c *Conflict) Set(assignments ...Assignment) *Conflict {
 // the insert leaves the column to the database: a zero field with a default,
 // whose offered value is the database's default. There it writes what e holds,
 // zero or not, as Update would (#142). E is nil when the clause is only checked.
+// A field of another model is ErrWrongModel.
 //
 // Offered names the columns of an INSERT ... SELECT, nil for rows of entities.
 // Its offered row holds the default of every other column, so the update
@@ -177,6 +215,10 @@ func (c *Conflict) clause(
 	e unsafe.Pointer,
 	offered []string,
 ) (*qb.Conflict, error) {
+	if err := c.foreign(model); err != nil {
+		return nil, err
+	}
+
 	out := &qb.Conflict{Columns: c.columns, Target: partialTarget(model, c.columns)}
 
 	if c.nothing {
