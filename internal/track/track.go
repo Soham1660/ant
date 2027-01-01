@@ -106,6 +106,50 @@ func (e *Entry) Stored(c Copy) {
 	}
 }
 
+// With returns c with v for field f of model m.
+func (c Copy) With(m *meta.Model, f *meta.Field, v reflect.Value) Copy {
+	return Copy{snapshotWith(m, c.snapshot, f, v)}
+}
+
+// snapshotWith returns a copy of snapshot with v for f.
+func snapshotWith(
+	m *meta.Model,
+	snapshot unsafe.Pointer,
+	f *meta.Field,
+	v reflect.Value,
+) unsafe.Pointer {
+	entity := entityOf(m, snapshot)
+	f.Value(entity).Set(v)
+
+	return snapshotOf(m, entity)
+}
+
+// Wrote records that a statement other than the entity's own gave f of its row the
+// value v, as the touch of a parent does, and returns the change. The entity gets v as
+// well, unless the application gave f another value, which is still to save.
+func (e *Entry) Wrote(f *meta.Field, v reflect.Value) Change {
+	before := e.snapshot
+	follows := e.Holds(e.Entity) && unchanged(e.Model, f, e.Entity, before)
+
+	e.snapshot = snapshotWith(e.Model, before, f, v)
+	wrote := e.snapshot
+
+	if follows {
+		f.Value(e.Entity).Set(v)
+	}
+
+	return e.writes().columns.record(
+		func() {
+			if follows && e.Holds(e.Entity) && unchanged(e.Model, f, e.Entity, wrote) {
+				f.Value(e.Entity).Set(f.Value(entityOf(e.Model, before)))
+			}
+
+			e.snapshot = before
+		},
+		e.stale,
+	)
+}
+
 // Changed returns the stored fields that differ from the snapshot. The key is
 // never included.
 func (e *Entry) Changed() []*meta.Field {
@@ -276,6 +320,132 @@ func (e *Entry) SetMembers(r *meta.Relation, members map[any]*Entry) {
 
 	next[r] = members
 	e.Members = next
+}
+
+// HoldUntracked records that relation r of e, whose rows are of model m, holds rows,
+// which have keys and are not tracked: some of their columns were not loaded, or the
+// query was told not to. A row taken out of r later is known to have been in it all the
+// same. The entries of the elements r held before go, unless marked by hand: left, they
+// would be taken to have moved to these, whose missing columns would look like edits.
+func (t *Tracker) HoldUntracked(
+	e *Entry,
+	r *meta.Relation,
+	m *meta.Model,
+	rows []unsafe.Pointer,
+) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.wake()
+
+	for _, old := range e.Members[r] {
+		if old != nil && old.State == Unchanged {
+			t.forget(old)
+		}
+	}
+
+	if t.partial == nil {
+		t.partial = map[heldRelation]map[any][]any{}
+		t.partly = map[unsafe.Pointer]any{}
+	}
+
+	members := make(map[any]*Entry, len(rows))
+	held := make(map[any][]any, len(rows))
+
+	for _, row := range rows {
+		key, _ := m.KeyOf(row)
+		t.partly[row] = key
+		values := []any{key}
+
+		// The key of several columns is text, for a map.
+		if len(m.Keys) > 1 {
+			values = values[:0]
+
+			for _, f := range m.Keys {
+				values = append(values, f.Value(row).Interface())
+			}
+		}
+
+		members[key], held[key] = nil, values
+
+		delete(t.let, identityOf(m, key))
+
+		if r.Kind == meta.One {
+			e.SetParent(r, key)
+		}
+	}
+
+	if r.Kind == meta.Many {
+		e.SetMembers(r, members)
+	}
+
+	t.partial[heldRelation{e, r}] = held
+}
+
+// Untracked returns the values of the key of the row of m that relation r of e held by
+// key, if it was loaded into r without being tracked, and was not let go of since, as a
+// row that was detached, deleted or found missing is.
+func (t *Tracker) Untracked(e *Entry, r *meta.Relation, m *meta.Model, key any) ([]any, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	values, held := t.partial[heldRelation{e, r}][key]
+	_, let := t.let[identityOf(m, key)]
+
+	return values, held && !let
+}
+
+// LoadedPartly reports whether the row of m at entity was loaded there without being
+// tracked, so that a zero value in it can be a column that was not read.
+func (t *Tracker) LoadedPartly(m *meta.Model, entity unsafe.Pointer) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	loaded, partly := t.partly[entity]
+	if !partly {
+		return false
+	}
+
+	key, ok := m.KeyOf(entity)
+
+	return ok && key == loaded
+}
+
+// LetGo records that the tracker has no say over the row of m with the key any longer.
+func (t *Tracker) LetGo(m *meta.Model, key any) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.letGoOf(identityOf(m, key))
+}
+
+// letGoOf is LetGo, with the tracker locked. Only a row loaded without being tracked is
+// asked for, so nothing is kept until there is one.
+func (t *Tracker) letGoOf(id identity) {
+	if len(t.partial) == 0 {
+		return
+	}
+
+	if t.let == nil {
+		t.let = map[identity]struct{}{}
+	}
+
+	t.let[id] = struct{}{}
+}
+
+// Loaded returns an entry of the row at entity that is not tracked, for a save that
+// reads a row to let go of it.
+func Loaded(m *meta.Model, entity unsafe.Pointer) *Entry {
+	id, keyed := keyOf(m, entity)
+
+	return &Entry{
+		Model:    m,
+		Entity:   entity,
+		State:    Unchanged,
+		snapshot: snapshotOf(m, entity),
+		key:      id.rowKey,
+		keyed:    keyed,
+	}
 }
 
 // SetParent records the key a loaded many-to-one relation holds.
@@ -631,6 +801,13 @@ type Tracker struct {
 	// swept holds the seq at each model's last bulk delete. An entry begun by
 	// then may be of a row that delete removed, which ant cannot name.
 	swept map[*meta.Model]uint64
+	// partial holds the relations whose rows were loaded without being tracked, with the
+	// values of each row's key. let holds the rows that the application let go of, or
+	// that were found missing, since the first of those: Untracked.
+	partial map[heldRelation]map[any][]any
+	let     map[identity]struct{}
+	// partly holds the key of each of those rows by where it was loaded: LoadedPartly.
+	partly map[unsafe.Pointer]any
 	// pending holds the loads whose rows have no entries yet, oldest first. Every
 	// method that needs entries makes them first, with wake.
 	pending []*batch
@@ -638,6 +815,12 @@ type Tracker struct {
 	// state. They run with the tracker locked, so they must not call back into it.
 	OnTrack func(*Entry)
 	OnState func(e *Entry, from, to State)
+}
+
+// heldRelation is a relation of one tracked entity.
+type heldRelation struct {
+	entry    *Entry
+	relation *meta.Relation
 }
 
 // Claim is one operation's hold on a tracker. Operations that load into the
@@ -810,6 +993,8 @@ func (t *Tracker) start(
 	if keyed {
 		e.key, e.keyed = id.rowKey, true
 
+		delete(t.let, id)
+
 		if known == nil {
 			known = t.first.of(m, true)
 		}
@@ -862,6 +1047,7 @@ func (t *Tracker) identify(e *Entry) {
 	if id, ok := keyOf(e.Model, e.Entity); ok {
 		e.key, e.keyed = id.rowKey, true
 
+		delete(t.let, id)
 		t.first.claim(id, e)
 	}
 }
@@ -1336,6 +1522,8 @@ func (t *Tracker) Remove(m *meta.Model, entity unsafe.Pointer) {
 
 	if e := t.at(m, entity); e != nil {
 		t.forget(e)
+	} else if id, ok := keyOf(m, entity); ok {
+		t.letGoOf(id)
 	}
 }
 
@@ -1485,7 +1673,7 @@ func (t *Tracker) ForgetAlone(mark, end uint64) bool {
 
 		for _, members := range e.Members {
 			for _, member := range members {
-				if member.seq > mark && member.seq <= end {
+				if member != nil && member.seq > mark && member.seq <= end {
 					return false
 				}
 			}
@@ -1544,6 +1732,7 @@ func (t *Tracker) forget(e *Entry) {
 
 	if e.keyed {
 		t.first.release(e.id(), e)
+		t.letGoOf(e.id())
 	}
 
 	// The order is not searched for one entry. It is cleaned once it holds
@@ -1581,6 +1770,7 @@ func (t *Tracker) restore(e *Entry) {
 
 	if e.keyed {
 		t.first.claim(e.id(), e)
+		delete(t.let, e.id())
 	}
 }
 
@@ -1599,6 +1789,9 @@ func (t *Tracker) Clear() {
 
 	clear(t.entries)
 	clear(t.first)
+	clear(t.partial)
+	clear(t.let)
+	clear(t.partly)
 
 	t.order, t.sorted, t.pending = nil, true, nil
 }
