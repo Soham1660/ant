@@ -2,6 +2,7 @@ package qb_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -404,4 +405,116 @@ func TestAliasedRelationSubqueryOrder(t *testing.T) {
 		t,
 		pick("ant_related_f1", moved),
 		qb.Aliased(pick("ant_related", outer), table, "ant_related"))
+}
+
+// TestMovedNamesTheOtherTable checks that a condition on one table becomes one on
+// another, with its columns, also where a subquery reads that other table itself.
+func TestMovedNamesTheOtherTable(t *testing.T) {
+	base := &qb.TableRef{Name: "bases"}
+	model := &qb.TableRef{Name: "models"}
+	from := qb.Column{Table: base, Name: "code"}
+	own := qb.Column{Table: model, Name: "code"}
+	to := qb.Column{Table: model, Name: "model_code"}
+
+	moved := func(c qb.Cond) qb.Cond {
+		return qb.Moved(
+			c,
+			base,
+			model,
+			func(qb.Column) qb.Column { return to },
+			func(beside qb.Expr, p qb.Param) qb.Param {
+				return qb.Param{Value: fmt.Sprintf("%v beside %T", p.Value, beside)}
+			},
+		)
+	}
+
+	require.Equal(
+		t,
+		qb.And{
+			Children: []qb.Cond{
+				qb.Compare{Left: to, Op: qb.OpEq, Right: own},
+				qb.IsNull{Left: qb.JSONValue{Doc: to, Path: []string{"a"}}},
+			},
+		},
+		moved(qb.And{
+			Children: []qb.Cond{
+				qb.Compare{Left: from, Op: qb.OpEq, Right: own},
+				qb.IsNull{Left: qb.JSONValue{Doc: from, Path: []string{"a"}}},
+			},
+		}),
+	)
+
+	exists := moved(qb.Exists{
+		Select: &qb.Select{
+			From:  qb.Source{Table: model},
+			Where: []qb.Cond{qb.Compare{Left: own, Op: qb.OpEq, Right: from}},
+		},
+	}).(qb.Exists)
+
+	secret := qb.Moved(
+		qb.JSONContains{Doc: from, Value: 1},
+		base,
+		model,
+		func(qb.Column) qb.Column { return to },
+		func(_ qb.Expr, p qb.Param) qb.Param { return qb.Param{Value: qb.Secret{V: p.Value}} },
+	)
+	require.Equal(t, qb.JSONContains{Doc: to, Value: 1, Sensitive: true}, secret)
+
+	inner := exists.Select.From.Alias
+	require.NotEmpty(t, inner, "the inner table hides the outer one")
+
+	require.Equal(
+		t,
+		[]qb.Cond{qb.Compare{
+			Left:  qb.Column{Table: model, Alias: inner, Name: "code"},
+			Op:    qb.OpEq,
+			Right: to,
+		}},
+		exists.Select.Where,
+	)
+
+	one := qb.Param{Value: 1}
+	beside := func(what string) qb.Param { return qb.Param{Value: "1 beside qb." + what} }
+
+	call := func(c qb.Column, p qb.Param) qb.Expr {
+		return qb.Func{Name: "F", Args: []qb.Expr{c, p}}
+	}
+
+	require.Equal(
+		t,
+		qb.And{
+			Children: []qb.Cond{
+				qb.Compare{Left: to, Op: qb.OpEq, Right: beside("Column")},
+				qb.In{Left: to, Values: []qb.Expr{beside("Column"), beside("Column")}},
+				qb.Between{Left: to, Low: beside("Column"), High: beside("Column")},
+				qb.Fragment{SQL: "? = ?", Args: []qb.Expr{to, beside("Fragment")}},
+				qb.Compare{Left: call(to, beside("Func")), Op: qb.OpEq, Right: beside("Func")},
+				qb.IsNull{Left: qb.Binary{Left: to, Op: "+", Right: beside("Column")}},
+				qb.JSONContains{Doc: to, Value: 1},
+				qb.IsNull{
+					Left: qb.Case{
+						Whens: []qb.When{{If: qb.IsNull{Left: to}, Then: beside("Case")}},
+						Else:  beside("Case"),
+					},
+				},
+			},
+		},
+		moved(qb.And{
+			Children: []qb.Cond{
+				qb.CompareValue(from, qb.OpEq, 1),
+				qb.In{Left: from, Values: []qb.Expr{one, one}},
+				qb.Between{Left: from, Low: one, High: one},
+				qb.Fragment{SQL: "? = ?", Args: []qb.Expr{from, one}},
+				qb.CompareValue(call(from, one), qb.OpEq, 1),
+				qb.IsNull{Left: qb.Binary{Left: from, Op: "+", Right: one}},
+				qb.JSONContains{Doc: from, Value: 1},
+				qb.IsNull{
+					Left: qb.Case{
+						Whens: []qb.When{{If: qb.IsNull{Left: from}, Then: one}},
+						Else:  one,
+					},
+				},
+			},
+		}),
+	)
 }

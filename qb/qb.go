@@ -384,15 +384,64 @@ func Aliased(c Cond, table *TableRef, alias string) Cond {
 	return requalify{table: table, to: alias}.cond(c)
 }
 
+// Moved returns c with its references to table, including correlations inside its
+// subqueries, as references to the table to, whose column for each one column returns.
+// Each bound value becomes the one that value returns for it, which also gets what it is
+// bound beside, still with the columns of table: the other side of a comparison, or the
+// whole call, CASE or SQL fragment it is in.
+func Moved(
+	c Cond,
+	table, to *TableRef,
+	column func(Column) Column,
+	value func(beside Expr, value Param) Param,
+) Cond {
+	return requalify{
+		table:  table,
+		to:     to.Name,
+		column: column,
+		value:  value,
+	}.cond(c)
+}
+
 // requalify moves columns to the qualifier to: those of table that have no alias
 // yet, or with no table, those qualified by from.
 type requalify struct {
 	table *TableRef
 	from  string
 	to    string
+	// column, if set, returns the column of another table that one stands for, in place
+	// of giving it the alias to.
+	column func(Column) Column
+	// value, if set, returns what to bind in place of a value bound beside an expression.
+	value func(Expr, Param) Param
 	found *[]*Deferred // if set, gets each deferred subquery met
 	names map[string]bool
 	probe *bool
+}
+
+// bound returns e, which stands beside an expression, as value has it bound.
+func (q requalify) bound(beside, e Expr) Expr {
+	p, ok := ParamOf(e)
+	if q.value == nil || !ok {
+		return e
+	}
+
+	return q.value(beside, p)
+}
+
+// boundEach is bound for each of in.
+func (q requalify) boundEach(beside Expr, in []Expr) []Expr {
+	if q.value == nil || in == nil {
+		return in
+	}
+
+	out := make([]Expr, len(in))
+
+	for i, e := range in {
+		out[i] = q.bound(beside, e)
+	}
+
+	return out
 }
 
 func (q requalify) matches(c Column) bool {
@@ -855,21 +904,24 @@ func (q requalify) cond(c Cond) Cond {
 		return Compare{
 			Left:    expr(c.Left),
 			Op:      c.Op,
-			Right:   expr(c.Right),
+			Right:   expr(q.bound(c.Left, c.Right)),
 			Decimal: c.Decimal,
 			Escape:  c.Escape,
 		}
 	case In:
-		c.Left, c.Values = expr(c.Left), q.exprs(c.Values)
+		c.Values = q.exprs(q.boundEach(c.Left, c.Values))
+		c.Left = expr(c.Left)
 		c.Sub, c.Deferred = q.subquery(c.Sub, c.Deferred)
 
 		return c
 	case Between:
-		return Between{expr(c.Left), expr(c.Low), expr(c.High)}
+		low, high := q.bound(c.Left, c.Low), q.bound(c.Left, c.High)
+
+		return Between{expr(c.Left), expr(low), expr(high)}
 	case IsNull:
 		return IsNull{expr(c.Left), c.Negate}
 	case Fragment:
-		c.Args = q.exprs(c.Args)
+		c.Args = q.exprs(q.boundEach(c, c.Args))
 
 		return c
 	case Lazy:
@@ -901,6 +953,11 @@ func (q requalify) cond(c Cond) Cond {
 
 		return c
 	case JSONContains:
+		if q.value != nil {
+			_, secret := q.value(c.Doc, Param{Value: c.Value}).Value.(Secret)
+			c.Sensitive = c.Sensitive || secret
+		}
+
 		c.Doc = expr(c.Doc)
 
 		return c
@@ -957,6 +1014,10 @@ func (q requalify) expr(e Expr) Expr {
 				*q.probe = true
 			}
 
+			if q.column != nil {
+				return q.column(e)
+			}
+
 			e.Alias = q.to
 		}
 
@@ -968,7 +1029,7 @@ func (q requalify) expr(e Expr) Expr {
 	case Exists:
 		return q.cond(e).(Exists)
 	case Func:
-		e.Args = q.exprs(e.Args)
+		e.Args = q.exprs(q.boundEach(e, e.Args))
 		e.Filter = q.conds(e.Filter)
 
 		if e.Over != nil {
@@ -984,21 +1045,21 @@ func (q requalify) expr(e Expr) Expr {
 
 		return e
 	case Fragment:
-		e.Args = q.exprs(e.Args)
+		e.Args = q.exprs(q.boundEach(e, e.Args))
 
 		return e
 	case Binary:
-		e.Left, e.Right = expr(e.Left), expr(e.Right)
+		e.Left, e.Right = expr(e.Left), expr(q.bound(e.Left, e.Right))
 
 		return e
 	case Case:
 		whens := make([]When, len(e.Whens))
 
 		for i, w := range e.Whens {
-			whens[i] = When{q.cond(w.If), expr(w.Then)}
+			whens[i] = When{q.cond(w.If), expr(q.bound(e, w.Then))}
 		}
 
-		return Case{whens, expr(e.Else)}
+		return Case{whens, expr(q.bound(e, e.Else))}
 	case Collate:
 		return Collate{expr(e.Value), e.Collation}
 	case Cast:

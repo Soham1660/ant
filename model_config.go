@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"unsafe"
 
 	"github.com/skudra-go/ant/internal/meta"
@@ -108,15 +109,19 @@ func (m *Mixin) Filter(name string, filter func(context.Context) Cond) {
 	})
 }
 
-// configureMixins runs ConfigureMixin on each embedded struct that has it.
-func configureMixins(model *meta.Model) {
-	for sf := range model.Type.Fields() {
+// configureMixins runs ConfigureMixin on model for each struct t embeds that has it. One
+// that has none embeds two that have it, for Go then promotes neither, so those are
+// looked for in it.
+func configureMixins(model *meta.Model, t reflect.Type) {
+	for sf := range t.Fields() {
 		if !sf.Anonymous || sf.Type.Kind() != reflect.Struct {
 			continue
 		}
 
 		if mixin, ok := reflect.New(sf.Type).Interface().(MixinConfigurer); ok {
 			mixin.ConfigureMixin(&Mixin{model})
+		} else {
+			configureMixins(model, sf.Type)
 		}
 	}
 }
@@ -182,7 +187,7 @@ func runConfigure(model *meta.Model) error {
 	}
 
 	applyConventions(model)
-	configureMixins(model)
+	configureMixins(model, model.Type)
 
 	if err := configureBases(model, model.Type, ""); err != nil {
 		return err
@@ -329,16 +334,110 @@ func (b *ModelBuilder[E]) NoTimestamps[L Lazy](_ ...L) {
 // nothing. Inserts are not filtered, so set the filtered column on a new row
 // (InsertMany runs no hooks). It receives the call's context, which suits
 // tenancy. A filter that returns a Cond with an error fails the query.
-// Query.IgnoreFilters switches it off for a query.
+// Query.IgnoreFilters switches it off for a query. In the Configure of a struct that
+// models embed, the struct's probe fields stand for the model's.
 func (b *ModelBuilder[E]) Filter[S string](name S, filter func(context.Context) Cond) {
-	b.model.Filters = append(b.model.Filters, meta.Filter{
-		Name: string(name),
-		Build: func(ctx context.Context) (qb.Cond, error) {
-			c := filter(ctx)
+	build := func(ctx context.Context) (qb.Cond, error) {
+		c := filter(ctx)
 
-			return c.node, c.err
-		},
-	})
+		return c.node, c.err
+	}
+
+	if b.at != "" {
+		build = baseFilter(b.model, meta.Of[E](), b.at, build)
+	}
+
+	b.model.Filters = append(b.model.Filters, meta.Filter{Name: string(name), Build: build})
+}
+
+// baseFilter returns build, a filter on the fields of base, as one on those of model,
+// which embeds base at the Go path at. The filter names its fields each time it runs,
+// so unlike those of the builder's other calls they can't be looked up once (#844).
+func baseFilter(
+	model, base *meta.Model,
+	at string,
+	build func(context.Context) (qb.Cond, error),
+) func(context.Context) (qb.Cond, error) {
+	own := func(column string) *meta.Field {
+		i := slices.IndexFunc(base.Fields, func(f *meta.Field) bool { return f.Column == column })
+		if i < 0 {
+			return nil
+		}
+
+		return fieldAt(model, at+"."+base.Fields[i].Name)
+	}
+
+	of := func(c qb.Column) *meta.Field {
+		if c.Table != base.Table {
+			return nil
+		}
+
+		return own(c.Name)
+	}
+
+	return func(ctx context.Context) (qb.Cond, error) {
+		c, err := build(ctx)
+		if err != nil || c == nil {
+			return c, err
+		}
+
+		return qb.Moved(
+			c,
+			base.Table,
+			model.Table,
+			func(c qb.Column) qb.Column {
+				if f := own(c.Name); f != nil {
+					return model.Col(f)
+				}
+
+				return c
+			},
+			func(beside qb.Expr, p qb.Param) qb.Param { return boundBeside(beside, p, of) },
+		), nil
+	}
+}
+
+// boundBeside returns p, a value bound beside an expression, as it is bound for the
+// fields that fieldOf returns for the columns there: as a day, or hidden from logs. What
+// the model's configuration says of a field is not known where the base names its own.
+func boundBeside(
+	beside qb.Expr,
+	p qb.Param,
+	fieldOf func(qb.Column) *meta.Field,
+) qb.Param {
+	if _, secret := p.Value.(qb.Secret); secret {
+		return p
+	}
+
+	value := p.Value
+
+	if f := givenBy(beside, fieldOf); f != nil {
+		value = asDay(f, value)
+	}
+
+	return hidden(value, reads(beside, func(c qb.Column) bool {
+		f := fieldOf(c)
+
+		return f != nil && f.Sensitive
+	}))
+}
+
+// givenBy returns the field whose values e gives, or nil: that of a column, or of a
+// function that returns one of its values, as Expr.of says of it.
+func givenBy(e qb.Expr, fieldOf func(qb.Column) *meta.Field) *meta.Field {
+	switch e := e.(type) {
+	case qb.Column:
+		return fieldOf(e)
+	case qb.Func:
+		switch e.Name {
+		case "COALESCE", "MIN", "MAX", "LAG", "LEAD":
+			if len(e.Args) > 0 {
+				return givenBy(e.Args[0], fieldOf)
+			}
+		}
+	}
+
+	return nil
 }
 
 func (b *ModelBuilder[E]) keyField[_ Lazy](ref FieldRef) *meta.Field {
@@ -368,10 +467,13 @@ func (b *ModelBuilder[E]) embedded[_ Lazy](ref FieldRef) *meta.Field {
 		return nil
 	}
 
-	name := b.at + "." + ref.field.Name
+	return fieldAt(b.model, b.at+"."+ref.field.Name)
+}
 
-	for _, f := range b.model.Fields {
-		if f.Name == name {
+// fieldAt returns the field of model at a Go path, or nil.
+func fieldAt(model *meta.Model, path string) *meta.Field {
+	for _, f := range model.Fields {
+		if f.Name == path {
 			return f
 		}
 	}
