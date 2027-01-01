@@ -84,34 +84,38 @@ func TestConformanceSettingAnIntegerFromADecimal(t *testing.T) {
 
 		field := &fixture.Tickets.Votes
 		votes, amount := ant.Col(field), ant.Col(&fixture.Tickets.Amount)
-		quarter := amount.Div(decimal.NewFromInt(16))
 
 		for n, tc := range []struct {
-			name  string
-			value ant.Expr[*int]
+			name   string
+			amount string
+			value  ant.Expr[*int]
 			// SQL Server cuts a fraction off, and the others round it.
 			rounded, cut []*int
 		}{
 			{
 				"divided",
+				"4.00",
 				votes.DivExpr(amount),
 				[]*int{number(3), number(-3), number(2), nil},
 				[]*int{number(2), number(-2), number(2), nil},
 			},
 			{
 				"multiplied",
-				votes.TimesExpr(quarter),
+				"0.25",
+				votes.TimesExpr(amount),
 				[]*int{number(3), number(-3), number(2), nil},
 				[]*int{number(2), number(-2), number(2), nil},
 			},
 			{
 				"then added to",
+				"4.00",
 				votes.DivExpr(amount).Plus(number(1)),
 				[]*int{number(4), number(-2), number(3), nil},
 				[]*int{number(3), number(-1), number(3), nil},
 			},
 			{
 				"in a CASE",
+				"4.00",
 				ant.Case[*int]().
 					WhenExpr(ant.Ne(field, number(9)), votes.DivExpr(amount)).
 					ElseExpr(votes),
@@ -128,12 +132,13 @@ func TestConformanceSettingAnIntegerFromADecimal(t *testing.T) {
 			first := int64(10*n + 1)
 
 			for id, ticket := range []fixture.Ticket{
-				{Votes: number(10), Amount: decimal.RequireFromString("4.00")},
-				{Votes: number(-10), Amount: decimal.RequireFromString("4.00")},
-				{Votes: number(9), Amount: decimal.RequireFromString("4.00")},
-				{Amount: decimal.RequireFromString("4.00")},
+				{Votes: number(10)},
+				{Votes: number(-10)},
+				{Votes: number(9)},
+				{},
 			} {
 				ticket.ID, ticket.Ref = first+int64(id), uuid.New()
+				ticket.Amount = decimal.RequireFromString(tc.amount)
 				require.NoError(t, db.Tickets.Insert(ctx, &ticket))
 			}
 
