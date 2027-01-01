@@ -74,6 +74,101 @@ func TestConformanceDividingAWholeDecimal(t *testing.T) {
 	})
 }
 
+// An integer column computed with a decimal is stored as an integer, which SQLite
+// would otherwise keep with its fraction, and the next read would refuse (#899).
+func TestConformanceSettingAnIntegerFromADecimal(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, target testdb.Target) {
+		ctx := t.Context()
+		db := fixture.OpenTickets(t, target)
+		number := func(n int) *int { return &n }
+
+		field := &fixture.Tickets.Votes
+		votes, amount := ant.Col(field), ant.Col(&fixture.Tickets.Amount)
+		quarter := amount.Div(decimal.NewFromInt(16))
+
+		for n, tc := range []struct {
+			name  string
+			value ant.Expr[*int]
+			// SQL Server cuts a fraction off, and the others round it.
+			rounded, cut []*int
+		}{
+			{
+				"divided",
+				votes.DivExpr(amount),
+				[]*int{number(3), number(-3), number(2), nil},
+				[]*int{number(2), number(-2), number(2), nil},
+			},
+			{
+				"multiplied",
+				votes.TimesExpr(quarter),
+				[]*int{number(3), number(-3), number(2), nil},
+				[]*int{number(2), number(-2), number(2), nil},
+			},
+			{
+				"then added to",
+				votes.DivExpr(amount).Plus(number(1)),
+				[]*int{number(4), number(-2), number(3), nil},
+				[]*int{number(3), number(-1), number(3), nil},
+			},
+			{
+				"in a CASE",
+				ant.Case[*int]().
+					WhenExpr(ant.Ne(field, number(9)), votes.DivExpr(amount)).
+					ElseExpr(votes),
+				[]*int{number(3), number(-3), number(9), nil},
+				[]*int{number(2), number(-2), number(9), nil},
+			},
+		} {
+			want := tc.rounded
+
+			if target.Name == "sqlserver" {
+				want = tc.cut
+			}
+
+			first := int64(10*n + 1)
+
+			for id, ticket := range []fixture.Ticket{
+				{Votes: number(10), Amount: decimal.RequireFromString("4.00")},
+				{Votes: number(-10), Amount: decimal.RequireFromString("4.00")},
+				{Votes: number(9), Amount: decimal.RequireFromString("4.00")},
+				{Amount: decimal.RequireFromString("4.00")},
+			} {
+				ticket.ID, ticket.Ref = first+int64(id), uuid.New()
+				require.NoError(t, db.Tickets.Insert(ctx, &ticket))
+			}
+
+			_, err := db.Tickets.Where(ant.Gte(&fixture.Tickets.ID, first)).
+				Update(ctx, ant.SetExpr(field, tc.value))
+			require.NoError(t, err, tc.name)
+
+			for i, votes := range want {
+				ticket, err := db.Tickets.Find(ctx, first+int64(i))
+				require.NoError(t, err, "%s, ticket %d", tc.name, i+1)
+				require.Equal(t, votes, ticket.Votes, "%s, ticket %d", tc.name, i+1)
+			}
+		}
+	})
+}
+
+// A step stays exact past the integers a float holds, so it is not rounded as a
+// quotient is (#899).
+func TestConformanceIncKeepsALargeCount(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, target testdb.Target) {
+		ctx := t.Context()
+		db := fixture.OpenTickets(t, target)
+		id := int64(1<<53 + 1)
+
+		require.NoError(t, db.Tickets.Insert(ctx, &fixture.Ticket{ID: id, Ref: uuid.New()}))
+
+		_, err := db.Tickets.Where(ant.Eq(&fixture.Tickets.ID, id)).
+			Update(ctx, ant.Inc(&fixture.Tickets.ID, 2))
+		require.NoError(t, err)
+
+		_, err = db.Tickets.Find(ctx, id+2)
+		require.NoError(t, err)
+	})
+}
+
 // Arithmetic between two columns, of one type or of two, gives the same on every
 // database, in a projection, a condition, an ordering, an aggregate and an update.
 func TestConformanceArithmeticBetweenExpressions(t *testing.T) {

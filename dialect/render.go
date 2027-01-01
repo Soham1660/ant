@@ -1840,8 +1840,21 @@ func (r *renderer) assignments(set []qb.Assignment) {
 	list(r, set, func(a qb.Assignment) {
 		r.quote(a.Column)
 		r.write(" = ")
-		r.expr(a.Value)
+		r.assignedValue(a)
 	})
+}
+
+// assignedValue writes the value of an assignment.
+func (r *renderer) assignedValue(a qb.Assignment) {
+	if !a.Whole || !r.s.StoresFractions {
+		r.expr(a.Value)
+
+		return
+	}
+
+	r.write("CAST(ROUND(")
+	r.expr(a.Value)
+	r.write(") AS INTEGER)")
 }
 
 func (r *renderer) returning(items []qb.Selected) {

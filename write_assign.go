@@ -150,10 +150,31 @@ func SetExpr[V any](field *V, value Expr[V]) Assignment {
 	}
 
 	return Assignment{
-		node:  qb.Assignment{Column: f.Column, Value: caseInto(f, value.node)},
+		node: qb.Assignment{
+			Column: f.Column,
+			Value:  caseInto(f, value.node),
+			Whole:  holdsInteger[V]() && fractional(value.node),
+		},
 		model: model,
 		refs:  value.refs,
 	}
+}
+
+// fractional reports whether node, an expression of an integer type, can have a
+// fraction: whether it computes with a number of another type, as an integer
+// column divided by a decimal one does.
+func fractional(node qb.Expr) bool {
+	switch n := node.(type) {
+	case qb.Binary:
+		return !n.Integer || fractional(n.Left) || fractional(n.Right)
+	case qb.Func:
+		return n.Name == "COALESCE" && slices.ContainsFunc(n.Args, fractional)
+	case qb.Case:
+		return fractional(n.Else) ||
+			slices.ContainsFunc(n.Whens, func(w qb.When) bool { return fractional(w.Then) })
+	}
+
+	return false
 }
 
 // caseInto returns node as it is written to f, with the bound values of a CASE
@@ -323,10 +344,15 @@ func step[V, N any](field *V, op string, n N) Assignment {
 
 	refs := model.Self()
 
-	return SetExpr(field, Expr[V]{
+	a := SetExpr(field, Expr[V]{
 		node: qb.Binary{Left: left, Op: op, Right: hidden(n, readsSensitive(col, refs))},
 		refs: refs,
 	})
+	// n is whole for an integer column, and rounding would take the last digits
+	// of a large count.
+	a.node.Whole = false
+
+	return a
 }
 
 // heldType is the value a field of type t holds: a pointer's element, or the
