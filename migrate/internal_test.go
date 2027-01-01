@@ -855,3 +855,107 @@ func TestJoinedMigrationsTerminateStatements(t *testing.T) {
 		require.NotContains(t, text, "\n;")
 	})
 }
+
+// A joined file runs each of its statements as the separate files did: what a client's
+// own line does in one doesn't reach the next, nor does a body with no end.
+func TestJoinedBody(t *testing.T) {
+	const (
+		procedure = "CREATE PROCEDURE p AS SELECT 1"
+		trigger   = "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET NEW.id = 1; END"
+	)
+
+	for _, test := range []struct {
+		name    string
+		dialect dialect.Dialect
+		body    string
+		want    string
+	}{
+		{"closed", postgres.Dialect, "SELECT 1;", "SELECT 1;"},
+		{"closed, then a comment", postgres.Dialect, "SELECT 1; -- x", "SELECT 1; -- x"},
+		{"open", sqlite.Dialect, "SELECT 1", "SELECT 1\n;"},
+		{"a column named go", postgres.Dialect, "SELECT 1 AS\ngo", "SELECT 1 AS\ngo\n;"},
+		{"a procedure", sqlserver.Dialect, procedure, procedure + "\nGO"},
+		{"a procedure and ;", sqlserver.Dialect, procedure + ";", procedure + ";\nGO"},
+		{"a table", sqlserver.Dialect, "CREATE TABLE a (id int)", "CREATE TABLE a (id int)\n;"},
+		{"GO", sqlserver.Dialect, procedure + "\ngo -- x\n", procedure + "\ngo -- x"},
+		{"GO and a count", sqlserver.Dialect, "SELECT 1\nGO 3", "SELECT 1\nGO 3"},
+		{
+			"a delimiter",
+			mysql.Dialect,
+			"DELIMITER ;;\n" + trigger + ";;",
+			"DELIMITER ;;\n" + trigger + ";;\nDELIMITER ;",
+		},
+		{
+			"a delimiter and an open statement",
+			mysql.MariaDB,
+			"DELIMITER $$\nSELECT 1$$\n" + trigger + " -- x",
+			"DELIMITER $$\nSELECT 1$$\n" + trigger + " -- x\n$$\nDELIMITER ;",
+		},
+		{
+			"a delimiter set back",
+			mysql.Dialect,
+			"DELIMITER $$\n" + trigger + "$$\ndelimiter ;",
+			"DELIMITER $$\n" + trigger + "$$\ndelimiter ;",
+		},
+		{"a delimiter in text", mysql.Dialect, "SELECT '\nDELIMITER $$\n'", "SELECT '\nDELIMITER $$\n'\n;"},
+		{"a delimiter alone", mysql.Dialect, "DELIMITER $$", "DELIMITER $$\nDELIMITER ;"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d, err := schema.Of(test.dialect)
+			require.NoError(t, err)
+
+			next := "INSERT INTO a VALUES (1);\nINSERT INTO a VALUES (2);"
+			joined := joinedBodies(d, []Migration{
+				{Version: "0001", SQL: test.body},
+				{Version: "0002", SQL: next},
+			})
+			require.Equal(t, []string{test.want, next}, joined)
+
+			both := d.Runner.Split(d, joined[0]+"\n\n"+joined[1])
+			require.Len(t, both, len(d.Runner.Split(d, test.body))+2)
+			require.Equal(t, "INSERT INTO a VALUES (2)", both[len(both)-1])
+		})
+	}
+
+	t.Run("what a later file needs", func(t *testing.T) {
+		d, err := schema.Of(sqlserver.Dialect)
+		require.NoError(t, err)
+
+		inGo := func(context.Context, any, *sql.Tx) error { return nil }
+
+		for _, last := range []string{"SELECT 2\nGO 2", "CREATE VIEW v AS SELECT 2 AS n"} {
+			// A Go migration has no body, and the last one takes no ending.
+			joined := joinedBodies(d, []Migration{
+				{Version: "0001", SQL: "SELECT 1;"},
+				{Version: "0002", run: inGo},
+				{Version: "0003", SQL: last},
+				{Version: "0004", run: inGo},
+			})
+			require.Equal(t, []string{"SELECT 1;\nGO", "", last, ""}, joined)
+		}
+
+		require.Equal(
+			t,
+			[]string{"SELECT 1", "SELECT 2", "SELECT 2"},
+			d.Runner.Split(d, "SELECT 1;\nGO\nSELECT 2\nGO 2"),
+		)
+	})
+}
+
+// up records when a migration ran in UTC, and so does the file of script, as the two are
+// compared. CURRENT_TIMESTAMP is the clock of the server's zone on SQL Server (#898).
+func TestScriptRecordsUTC(t *testing.T) {
+	for _, test := range []struct {
+		dialect dialect.Dialect
+		now     string
+	}{
+		{postgres.Dialect, "CURRENT_TIMESTAMP"},
+		{sqlserver.Dialect, "SYSUTCDATETIME()"},
+	} {
+		d, err := schema.Of(test.dialect)
+		require.NoError(t, err)
+
+		insert := history{d: d, table: "ant_migrations"}.insertScript(Migration{Version: "0001"})
+		require.Contains(t, insert, ", "+test.now+", 0, ")
+	}
+}
