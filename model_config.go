@@ -771,6 +771,11 @@ func (b *ModelBuilder[E]) HasOne[R any](
 // Through. Its columns default to the singular model names plus _id, such as
 // user_id and role_id. For extra columns on the join table, model it instead and
 // use two one-to-many relations.
+//
+// The two foreign keys of a join table that migrations make are ON DELETE CASCADE.
+// OnDelete, OnUpdate, ConstraintName, NoForeignKey and NoIndex would not say which
+// key they are for, so they are ErrBadSchema: make the join table a model, whose own
+// BelongsTo relations set them for each key.
 func (b *ModelBuilder[E]) ManyToMany[R any](rel *[]R) *RelationBuilder {
 	out := configureRelation(b, rel)
 	if out.relation != nil {
@@ -800,6 +805,8 @@ func configureRelation[E, V any](b *ModelBuilder[E], rel *V) *RelationBuilder {
 
 	if r.Owner != b.model {
 		b.fail(wrongRelation(r, b.model))
+
+		return &RelationBuilder{fail: func(error) {}}
 	}
 
 	return &RelationBuilder{relation: r, fail: b.fail[struct{}]}
@@ -1094,6 +1101,13 @@ type RelationBuilder struct {
 	fail     func(error)
 }
 
+// keyOption records that name was set, for a many-to-many relation to refuse.
+func (r *RelationBuilder) keyOption(name string) {
+	if !slices.Contains(r.relation.KeyOptions, name) {
+		r.relation.KeyOptions = append(r.relation.KeyOptions, name)
+	}
+}
+
 // Through names the join table of a many-to-many relation.
 func (r *RelationBuilder) Through(table string) *RelationBuilder {
 	if r.relation != nil && r.relation.Pivot != nil {
@@ -1141,6 +1155,7 @@ func (r *RelationBuilder) References[V any](field *V) *RelationBuilder {
 func (r *RelationBuilder) OnDelete(action Action) *RelationBuilder {
 	if r.relation != nil {
 		r.relation.OnDelete = action
+		r.keyOption("OnDelete")
 	}
 
 	return r
@@ -1150,6 +1165,7 @@ func (r *RelationBuilder) OnDelete(action Action) *RelationBuilder {
 func (r *RelationBuilder) OnUpdate(action Action) *RelationBuilder {
 	if r.relation != nil {
 		r.relation.OnUpdate = action
+		r.keyOption("OnUpdate")
 	}
 
 	return r
@@ -1265,6 +1281,7 @@ func (r *RelationBuilder) Inverse[P any](back **P) *RelationBuilder {
 func (r *RelationBuilder) ConstraintName(name string) *RelationBuilder {
 	if r.relation != nil {
 		r.relation.ConstraintName = name
+		r.keyOption("ConstraintName")
 	}
 
 	return r
@@ -1275,6 +1292,7 @@ func (r *RelationBuilder) ConstraintName(name string) *RelationBuilder {
 func (r *RelationBuilder) NoForeignKey() *RelationBuilder {
 	if r.relation != nil {
 		r.relation.NoForeignKey = true
+		r.keyOption("NoForeignKey")
 	}
 
 	return r
@@ -1284,6 +1302,7 @@ func (r *RelationBuilder) NoForeignKey() *RelationBuilder {
 func (r *RelationBuilder) NoIndex() *RelationBuilder {
 	if r.relation != nil {
 		r.relation.NoIndex = true
+		r.keyOption("NoIndex")
 	}
 
 	return r
