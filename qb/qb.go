@@ -1110,6 +1110,9 @@ const (
 type Selected struct {
 	Value Expr
 	Alias string
+	// Whole says that an INSERT ... SELECT writes the item to an integer column,
+	// and that Value can have a fraction, as Assignment.Whole does.
+	Whole bool
 }
 
 // Joined is a parenthesized table join, such as (a JOIN b ON ...).

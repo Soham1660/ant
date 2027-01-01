@@ -168,10 +168,15 @@ func fractional(node qb.Expr) bool {
 	case qb.Binary:
 		return !n.Integer || fractional(n.Left) || fractional(n.Right)
 	case qb.Func:
-		return n.Name == "COALESCE" && slices.ContainsFunc(n.Args, fractional)
+		return slices.ContainsFunc(n.Args, fractional)
 	case qb.Case:
 		return fractional(n.Else) ||
 			slices.ContainsFunc(n.Whens, func(w qb.When) bool { return fractional(w.Then) })
+	case qb.Subquery:
+		return n.Select != nil &&
+			slices.ContainsFunc(n.Select.Columns, func(c qb.Selected) bool {
+				return fractional(c.Value)
+			})
 	}
 
 	return false
@@ -344,15 +349,10 @@ func step[V, N any](field *V, op string, n N) Assignment {
 
 	refs := model.Self()
 
-	a := SetExpr(field, Expr[V]{
+	return SetExpr(field, Expr[V]{
 		node: qb.Binary{Left: left, Op: op, Right: hidden(n, readsSensitive(col, refs))},
 		refs: refs,
 	})
-	// n is whole for an integer column, and rounding would take the last digits
-	// of a large count.
-	a.node.Whole = false
-
-	return a
 }
 
 // heldType is the value a field of type t holds: a pointer's element, or the

@@ -155,22 +155,39 @@ func TestConformanceSettingAnIntegerFromADecimal(t *testing.T) {
 	})
 }
 
-// A step stays exact past the integers a float holds, so it is not rounded as a
-// quotient is (#899).
-func TestConformanceIncKeepsALargeCount(t *testing.T) {
+// A count past the integers a float holds keeps every digit where the value written
+// is whole, whether it is computed with a decimal or stepped (#899).
+func TestConformanceSettingALargeIntegerKeepsItsDigits(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, target testdb.Target) {
 		ctx := t.Context()
 		db := fixture.OpenTickets(t, target)
-		id := int64(1<<53 + 1)
+		large := 1<<53 + 1
 
-		require.NoError(t, db.Tickets.Insert(ctx, &fixture.Ticket{ID: id, Ref: uuid.New()}))
+		require.NoError(t, db.Tickets.Insert(ctx, &fixture.Ticket{
+			ID:     1,
+			Votes:  &large,
+			Ref:    uuid.New(),
+			Amount: decimal.NewFromInt(1),
+		}))
 
-		_, err := db.Tickets.Where(ant.Eq(&fixture.Tickets.ID, id)).
-			Update(ctx, ant.Inc(&fixture.Tickets.ID, 2))
-		require.NoError(t, err)
+		field := &fixture.Tickets.Votes
 
-		_, err = db.Tickets.Find(ctx, id+2)
-		require.NoError(t, err)
+		for _, step := range []struct {
+			name string
+			set  ant.Assignment
+			want int
+		}{
+			{"times a decimal", ant.SetExpr(field, ant.Col(field).TimesExpr(ant.Col(&fixture.Tickets.Amount))), large},
+			{"Inc", ant.Inc(field, 2), large + 2},
+			{"Dec", ant.Dec(field, 2), large},
+		} {
+			_, err := db.Tickets.Where(ant.Eq(&fixture.Tickets.ID, 1)).Update(ctx, step.set)
+			require.NoError(t, err, step.name)
+
+			ticket, err := db.Tickets.Find(ctx, 1)
+			require.NoError(t, err, step.name)
+			require.Equal(t, step.want, *ticket.Votes, step.name)
+		}
 	})
 }
 
