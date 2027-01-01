@@ -219,11 +219,16 @@ const (
 	probeOnly // JoinUsing reads only the column's name, which both sides have
 )
 
-// updates lists the methods that write their assignments to the query's rows.
-var updates = map[string]bool{
-	"Update":          true,
-	"UpdateReturning": true,
-	"UpdateSQL":       true,
+// writes lists the methods that take the columns they write, as ant.Set, ant.F
+// and ant.Into name them, and where. All are of the model written to.
+var writes = map[string]fields{
+	"Update":          {1, 0},
+	"UpdateReturning": {1, 0},
+	"UpdateSQL":       {1, 0},
+	"UpdateMany":      {2, 0},
+	"WhenMatched":     {0, 0},
+	"WhenMatchedIf":   {1, 0},
+	"WhenNotMatched":  {0, 0},
 }
 
 // aggregates lists the functions that run a query, ctx and the query first,
@@ -1195,10 +1200,26 @@ func queryModels(t types.Type) []types.Type {
 
 	switch named.Obj().Name() {
 	case "Query", "Table", "Join2", "Join3", "Join4":
-	default:
-		return nil
+		return modelArgs(named)
 	}
 
+	return nil
+}
+
+// writtenModels returns the models a write goes to: those of the query or table
+// it is called on, or T of a *Merger[T]. A merge is no query of T alone, as its
+// conditions may name its source too, so queryModels leaves it out.
+func writtenModels(t types.Type) []types.Type {
+	if named := antType(t); named != nil && named.Obj().Name() == "Merger" {
+		return modelArgs(named)
+	}
+
+	return queryModels(t)
+}
+
+// modelArgs returns the type arguments of named, or nil when one holds a type
+// parameter.
+func modelArgs(named *types.Named) []types.Type {
 	var out []types.Type
 
 	for arg := range named.TypeArgs().Types() {
@@ -1312,8 +1333,8 @@ var singleModel = map[string]bool{
 
 // checkScope reports fields of models a query does not read: in its conditions,
 // its ordering and grouping, the columns it reads, the relations it loads, the
-// assignments of its updates, and the field an aggregate such as ant.SumOf reads
-// of it. A subquery may name its outer query's models in its conditions and its
+// columns its writes name, and the field an aggregate such as ant.SumOf reads of
+// it. A subquery may name its outer query's models in its conditions and its
 // ordering, so a query is judged there only where it is plainly not one: when
 // its chain ends in a call that runs it, such as All, when it is held in a
 // variable whose every use runs it or builds it up, or when it sits inside an
@@ -1339,12 +1360,20 @@ func (c *checker) checkScope(call *ast.CallExpr, stack []ast.Node) {
 		return
 	}
 
+	method := selector.Sel.Name
+
+	if columns, ok := writes[method]; ok {
+		if own := writtenModels(recvType); own != nil {
+			c.judgeWritten(columns.of(args), own, method)
+		}
+
+		return
+	}
+
 	own := queryModels(recvType)
 	if own == nil {
 		return
 	}
-
-	method := selector.Sel.Name
 
 	switch {
 	case method == "Where":
@@ -1354,8 +1383,11 @@ func (c *checker) checkScope(call *ast.CallExpr, stack []ast.Node) {
 		}
 
 		for _, condition := range c.conditions(args) {
-			if name := calleeName(pass, condition); singleModel[name] {
+			switch name := calleeName(pass, condition); {
+			case singleModel[name]:
 				c.judge(fieldFuncs[name].of(condition.Args), allowed, own, "")
+			case name == "InTuples":
+				c.judge(c.listed(first.of(condition.Args)), allowed, own, "")
 			}
 		}
 	case fieldMethods[method] == byScope:
@@ -1364,18 +1396,116 @@ func (c *checker) checkScope(call *ast.CallExpr, stack []ast.Node) {
 		}
 	case fieldMethods[method] == byOwn:
 		c.judge(fieldsOf(method, args), own, own, method)
-	case updates[method] && len(args) > 0:
-		for _, arg := range args[1:] {
-			assignment, ok := ast.Unparen(arg).(*ast.CallExpr)
-			if !ok {
+	case method == "Upsert":
+		for _, conflict := range (fields{2, 1}).of(args) {
+			c.judgeConflict(conflict, own)
+		}
+	case method == "InsertMany", method == "InsertFrom":
+		for _, arg := range elements((fields{2, 0}).of(args)) {
+			option, ok := ast.Unparen(arg).(*ast.CallExpr)
+			if !ok || !isAntCall(pass, option, "WithConflict") {
 				continue
 			}
 
-			if name := calleeName(pass, assignment); fieldFuncs[name] == first {
-				c.judge(first.of(assignment.Args), own, own, "ant."+name)
+			for _, conflict := range first.of(option.Args) {
+				c.judgeConflict(conflict, own)
 			}
 		}
 	}
+}
+
+// judgeWritten reports the columns among args, or in lists written out there, as
+// ant.Set, ant.F and ant.Into name them, that are of a model other than own. The
+// first field each takes is the column written. An ant.F says nothing of what it
+// is for, so its report names the method that takes it.
+func (c *checker) judgeWritten(args []ast.Expr, own []types.Type, method string) {
+	for _, arg := range elements(args) {
+		call, ok := ast.Unparen(arg).(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+
+		name := calleeName(c.pass, call)
+		if _, ok := fieldFuncs[name]; !ok {
+			continue
+		}
+
+		what := "ant." + name
+
+		if name == "F" {
+			what = method
+		}
+
+		c.judge(first.of(call.Args), own, own, what)
+	}
+}
+
+// judgeConflict reports the columns a conflict names that are of a model other
+// than own, the one it is written to. A *Conflict does not say which model it is
+// for, so only the calls written in the insert's argument are judged, back to
+// ant.OnConflict or to a variable, which may be for any table.
+func (c *checker) judgeConflict(conflict ast.Expr, own []types.Type) {
+	for {
+		call, ok := ast.Unparen(conflict).(*ast.CallExpr)
+		if !ok {
+			return
+		}
+
+		if isAntCall(c.pass, call, "OnConflict") {
+			c.judge(first.of(call.Args), own, own, "ant.OnConflict")
+
+			return
+		}
+
+		recv, recvType, args, ok := methodCall(c.pass, call)
+		if !ok || antType(recvType) == nil {
+			return
+		}
+
+		selector := ast.Unparen(indexed(call.Fun)).(*ast.SelectorExpr)
+		c.judgeWritten(args, own, selector.Sel.Name)
+
+		conflict = recv
+	}
+}
+
+// elements returns args, with the values of each list written out in the call,
+// as []ant.FieldRef{ant.F(&Users.Age)} is, in place of the list.
+func elements(args []ast.Expr) []ast.Expr {
+	var out []ast.Expr
+
+	for _, arg := range args {
+		list, ok := ast.Unparen(arg).(*ast.CompositeLit)
+		if !ok {
+			out = append(out, arg)
+
+			continue
+		}
+
+		for _, element := range list.Elts {
+			if pair, ok := element.(*ast.KeyValueExpr); ok {
+				element = pair.Value
+			}
+
+			out = append(out, element)
+		}
+	}
+
+	return out
+}
+
+// listed returns the field pointers of the ant.F calls among args, or in the
+// lists written out there.
+func (c *checker) listed(args []ast.Expr) []ast.Expr {
+	var out []ast.Expr
+
+	for _, arg := range elements(args) {
+		if call, ok := ast.Unparen(arg).(*ast.CallExpr); ok && isAntCall(c.pass, call, "F") {
+			out = append(out, first.of(call.Args)...)
+		}
+	}
+
+	return out
 }
 
 // judge reports each of fields whose probe's model is none of allowed. what

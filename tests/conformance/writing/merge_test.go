@@ -402,6 +402,7 @@ func TestConformanceMergeRefusals(t *testing.T) {
 				text: "MergeLabel.SKU is not a field of MergeProduct, so Merger.WhenMatched cannot use it",
 				run: func() (int64, error) {
 					return ant.Merge(&db.Products, source, sameSKU).
+						//antvet:ignore a field of another model, on purpose: the test checks the error
 						WhenMatched(ant.Set(&MergeLabels.SKU, "x")).
 						Exec(ctx)
 				},
@@ -412,6 +413,7 @@ func TestConformanceMergeRefusals(t *testing.T) {
 				text: "so Merger.WhenMatchedIf cannot use it",
 				run: func() (int64, error) {
 					return ant.Merge(&db.Products, source, sameSKU).
+						//antvet:ignore a field of another model, on purpose: the test checks the error
 						WhenMatchedIf(ant.Eq(&fixture.Wanteds.Rank, 1), rename, ant.Set(&MergeLabels.SKU, "x")).
 						Exec(ctx)
 				},
@@ -422,6 +424,8 @@ func TestConformanceMergeRefusals(t *testing.T) {
 				text: "MergeLabel.SKU is not a field of MergeProduct, so Merger.WhenNotMatched cannot use it",
 				run: func() (int64, error) {
 					return ant.Merge(&db.Products, ant.Values(db, fixture.Wanted{Name: "PEN-1", Rank: 1}), sameSKU).
+
+						//antvet:ignore a field of another model, on purpose: the test checks the error
 						WhenNotMatched(ant.Into(&MergeLabels.SKU, &fixture.Wanteds.Name)).
 						Exec(ctx)
 				},
