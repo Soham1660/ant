@@ -161,32 +161,34 @@ func TestConformanceSettingALargeIntegerKeepsItsDigits(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, target testdb.Target) {
 		ctx := t.Context()
 		db := fixture.OpenTickets(t, target)
-		large := 1<<53 + 1
+		id := int64(1<<53 + 1)
 
 		require.NoError(t, db.Tickets.Insert(ctx, &fixture.Ticket{
-			ID:     1,
-			Votes:  &large,
+			ID:     id,
 			Ref:    uuid.New(),
 			Amount: decimal.NewFromInt(1),
 		}))
 
-		field := &fixture.Tickets.Votes
+		field := &fixture.Tickets.ID
 
 		for _, step := range []struct {
 			name string
 			set  ant.Assignment
-			want int
+			want int64
 		}{
-			{"times a decimal", ant.SetExpr(field, ant.Col(field).TimesExpr(ant.Col(&fixture.Tickets.Amount))), large},
-			{"Inc", ant.Inc(field, 2), large + 2},
-			{"Dec", ant.Dec(field, 2), large},
+			{
+				"times a decimal",
+				ant.SetExpr(field, ant.Col(field).TimesExpr(ant.Col(&fixture.Tickets.Amount))),
+				id,
+			},
+			{"Inc", ant.Inc(field, 2), id + 2},
+			{"Dec", ant.Dec(field, 2), id},
 		} {
-			_, err := db.Tickets.Where(ant.Eq(&fixture.Tickets.ID, 1)).Update(ctx, step.set)
+			_, err := db.Tickets.Where(ant.Gt(field, 0)).Update(ctx, step.set)
 			require.NoError(t, err, step.name)
 
-			ticket, err := db.Tickets.Find(ctx, 1)
+			_, err = db.Tickets.Find(ctx, step.want)
 			require.NoError(t, err, step.name)
-			require.Equal(t, step.want, *ticket.Votes, step.name)
 		}
 	})
 }

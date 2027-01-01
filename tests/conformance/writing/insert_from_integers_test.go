@@ -9,6 +9,7 @@ import (
 	"github.com/skudra-go/ant"
 	"github.com/skudra-go/ant/dialect"
 	"github.com/skudra-go/ant/internal/testdb"
+	"github.com/skudra-go/ant/tests/conformance/fixture"
 )
 
 // Ballot is what a Tally is computed from.
@@ -17,6 +18,8 @@ type Ballot struct {
 	Votes  *int
 	Amount decimal.Decimal
 }
+
+func (Ballot) Configure(b *ant.ModelBuilder[Ballot]) { b.Key(&Ballots.ID).NotGenerated() }
 
 var Ballots = ant.Fields[Ballot]()
 
@@ -147,7 +150,7 @@ func TestConformanceInsertFromAnIntegerFromADecimal(t *testing.T) {
 			require.Equal(t, want.Votes, tally.Votes, tc.name)
 			require.Equal(t, want.Total, tally.Total, tc.name)
 
-			if !dialect.Supports(target.Dialect, dialect.OnConflict) {
+			if !fixture.Has(target, dialect.OnConflict) {
 				continue
 			}
 
